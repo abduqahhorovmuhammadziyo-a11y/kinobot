@@ -1,10 +1,17 @@
 import sqlite3
+import os
 
-DB_NAME = "uzfilm.db"
+# Railway'da Volume ulangan bo'lsa, /data papkasida doimiy saqlanadi.
+# Agar DB_PATH o'zgaruvchisi berilmagan bo'lsa (mahalliy kompyuterda), oddiy joyda saqlanadi.
+DB_NAME = os.getenv("DB_PATH", "uzfilm.db")
 
 
 def init_db():
     """Bazani va jadvalni yaratadi (agar mavjud bo'lmasa)"""
+    db_dir = os.path.dirname(DB_NAME)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute("""
