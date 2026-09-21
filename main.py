@@ -229,6 +229,18 @@ async def admin_panel(message: Message):
     )
 
 
+@dp.message(Command("restart"))
+async def restart_command(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    current_state = await state.get_state()
+    if current_state is None:
+        await message.answer("ℹ️ Hozir hech qanday jarayon ketayotgani yo'q.")
+        return
+    await state.clear()
+    await message.answer("🔄 Joriy jarayon (kino qo'shish/o'chirish) bekor qilindi.")
+
+
 @dp.callback_query(F.data == "admin_stats")
 async def admin_stats(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -313,8 +325,6 @@ async def panel_broadcast_send(message: Message, state: FSMContext):
         f"✔️ Muvaffaqiyatli: {sent_count}\n"
         f"❌ Yuborilmadi (bot bloklangan bo'lishi mumkin): {failed_count}"
     )
-
-
 @dp.callback_query(F.data == "admin_broadcast")
 async def admin_broadcast_callback(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
@@ -325,6 +335,8 @@ async def admin_broadcast_callback(callback: CallbackQuery, state: FSMContext):
     )
     await state.set_state(Broadcast.waiting_content)
     await callback.answer()
+
+
 # --- Kino qo'shish jarayoni (FSM) ---
 @dp.callback_query(F.data == "admin_add")
 async def admin_add_start(callback: CallbackQuery, state: FSMContext):
@@ -341,12 +353,12 @@ async def admin_add_code(message: Message, state: FSMContext):
     existing = get_movie(code)
     if existing:
         await message.answer(
-            f"⚠️ Bu kod ({code}) band. Baribir davom etsangiz, eski film ustiga yoziladi.\n\n"
-            "🎥 Endi filmni (video) yuboring:"
+            f"⚠️ Bu kod ({code}) band — bu kodda allaqachon film bor.\n\n"
+            "🔢 Iltimos, boshqa kod kiriting:"
         )
-    else:
-        await message.answer("🎥 Endi filmni (video) yuboring:")
+        return  # state hali ham waiting_code - qayta urinish uchun
 
+    await message.answer("🎥 Endi filmni (video) yuboring:")
     await state.update_data(code=code)
     await state.set_state(AddMovie.waiting_video)
 
@@ -401,6 +413,20 @@ async def admin_add_info(message: Message, state: FSMContext):
         parse_mode="HTML"
     )
 
+    # Filmni (poster/fon rasmi avtomatik, video o'zidan) e'lon kanaliga ham yuboramiz
+    try:
+        await bot.send_video(
+            chat_id=CHANNEL_USERNAME,
+            video=video_file_id,
+            caption=info,
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        await message.answer(
+            "⚠️ Film e'lon kanaliga yuborilmadi. Botning kanalga admin (post yuborish huquqi bilan) "
+            f"qo'shilganini tekshiring.\n\nXato: {e}"
+        )
+
 
 # --- Kino o'chirish jarayoni (FSM) ---
 @dp.callback_query(F.data == "admin_delete")
@@ -417,7 +443,6 @@ async def admin_delete_code(message: Message, state: FSMContext):
     code = message.text.strip()
     deleted = delete_movie(code)
     await state.clear()
-
     if deleted:
         await message.answer(f"🗑 Kod <b>{code}</b> bo'yicha film o'chirildi.", parse_mode="HTML")
     else:
@@ -431,4 +456,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main()) 
