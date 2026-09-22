@@ -47,6 +47,10 @@ class DeleteMovie(StatesGroup):
 
 class Broadcast(StatesGroup):
     waiting_content = State()
+
+
+class AnnouncePoster(StatesGroup):
+    waiting_photo = State()
 # =====================================================
 
 
@@ -102,8 +106,6 @@ def admin_menu_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="📊 Statistika", callback_data="admin_stats")],
         [InlineKeyboardButton(text="📢 Reklama yuborish", callback_data="admin_broadcast")],
     ])
-
-
 # Admin uchun pastda doim turadigan doimiy panel (/admin yozish shart emas)
 def admin_reply_panel() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
@@ -373,8 +375,6 @@ async def admin_add_video(message: Message, state: FSMContext):
             video=message.video.file_id
         )
         storage_file_id = sent.video.file_id
-        # Telegram avtomatik yaratgan fon rasmi (thumbnail) - e'lon uchun kerak bo'ladi
-        poster_file_id = sent.video.thumbnail.file_id if sent.video.thumbnail else None
     except Exception as e:
         await message.answer(
             "⚠️ Videoni saqlash kanaliga yuborib bo'lmadi. "
@@ -383,7 +383,7 @@ async def admin_add_video(message: Message, state: FSMContext):
         )
         return
 
-    await state.update_data(video_file_id=storage_file_id, poster_file_id=poster_file_id)
+    await state.update_data(video_file_id=storage_file_id)
     await message.answer(
         "📝 Endi film haqida ma'lumot kiriting.\n\n"
         "Masalan:\n"
@@ -406,7 +406,6 @@ async def admin_add_info(message: Message, state: FSMContext):
     data = await state.get_data()
     code = data["code"]
     video_file_id = data["video_file_id"]
-    poster_file_id = data.get("poster_file_id")
     info = message.text
 
     add_movie(code, video_file_id, info)
@@ -417,28 +416,86 @@ async def admin_add_info(message: Message, state: FSMContext):
         parse_mode="HTML"
     )
 
-    # Kanalga e'lon - faqat fon rasmi (poster) + ma'lumot, videoning o'zi emas
+    await message.answer(
+        "📢 Kanalga qanday e'lon qilaylik?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🎬 Video sifatida", callback_data=f"announce_video:{code}")],
+            [InlineKeyboardButton(text="🖼 Rasm (poster) sifatida", callback_data=f"announce_photo:{code}")],
+            [InlineKeyboardButton(text="🚫 E'lon qilinmasin", callback_data="announce_skip")],
+        ])
+    )
+
+
+@dp.callback_query(F.data.startswith("announce_video:"))
+async def announce_as_video(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    code = callback.data.split(":", 1)[1]
+    movie = get_movie(code)
+    if not movie:
+        await callback.answer("❌ Film topilmadi.", show_alert=True)
+        return
     try:
-        if poster_file_id:
-            await bot.send_photo(
-                chat_id=CHANNEL_USERNAME,
-                photo=poster_file_id,
-                caption=info,
-                parse_mode="HTML"
-            )
-        else:
-            # Agar fon rasmi topilmasa (kamdan-kam holat), faqat matn sifatida yuboramiz
-            await bot.send_message(
-                chat_id=CHANNEL_USERNAME,
-                text=info,
-                parse_mode="HTML"
-            )
-    except Exception as e:
-        await message.answer(
-            "⚠️ Film e'lon kanaliga yuborilmadi. Botning kanalga admin (post yuborish huquqi bilan) "
-            f"qo'shilganini tekshiring.\n\nXato: {e}"
+        await bot.send_video(
+chat_id=CHANNEL_USERNAME,
+            video=movie["video_file_id"],
+            caption=movie["info"],
+            parse_mode="HTML"
         )
- # --- Kino o'chirish jarayoni (FSM) ---
+        await callback.message.edit_text("✅ Kanalga video sifatida e'lon qilindi.")
+    except Exception as e:
+        await callback.message.edit_text(f"⚠️ Xato: {e}")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("announce_photo:"))
+async def announce_as_photo_start(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    code = callback.data.split(":", 1)[1]
+    await state.update_data(announce_code=code)
+    await state.set_state(AnnouncePoster.waiting_photo)
+    await callback.message.edit_text("🖼 Poster rasmini (fon rasmini) yuboring:")
+    await callback.answer()
+
+
+@dp.message(AnnouncePoster.waiting_photo, F.photo)
+async def announce_as_photo_receive(message: Message, state: FSMContext):
+    data = await state.get_data()
+    code = data["announce_code"]
+    movie = get_movie(code)
+    await state.clear()
+
+    if not movie:
+        await message.answer("❌ Film topilmadi.")
+        return
+
+    try:
+        await bot.send_photo(
+            chat_id=CHANNEL_USERNAME,
+            photo=message.photo[-1].file_id,
+            caption=movie["info"],
+            parse_mode="HTML"
+        )
+        await message.answer("✅ Kanalga rasm bilan e'lon qilindi.")
+    except Exception as e:
+        await message.answer(f"⚠️ Xato: {e}")
+
+
+@dp.message(AnnouncePoster.waiting_photo)
+async def announce_as_photo_wrong(message: Message):
+    await message.answer("⚠️ Iltimos, rasm (poster) yuboring.")
+
+
+@dp.callback_query(F.data == "announce_skip")
+async def announce_skip(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    await callback.message.edit_text("🚫 Kanalga e'lon qilinmadi.")
+    await callback.answer()
+
+
+# --- Kino o'chirish jarayoni (FSM) ---
 @dp.callback_query(F.data == "admin_delete")
 async def admin_delete_start(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
