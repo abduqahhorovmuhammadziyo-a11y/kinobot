@@ -209,7 +209,8 @@ async def get_movie_by_code(message: Message):
         await message.answer_video(
             video=movie["video_file_id"],
             caption=movie["info"],
-            parse_mode="HTML"
+            parse_mode="HTML",
+            protect_content=True
         )
     else:
         await message.answer("❌ Bunday kodli film topilmadi.")
@@ -372,6 +373,8 @@ async def admin_add_video(message: Message, state: FSMContext):
             video=message.video.file_id
         )
         storage_file_id = sent.video.file_id
+        # Telegram avtomatik yaratgan fon rasmi (thumbnail) - e'lon uchun kerak bo'ladi
+        poster_file_id = sent.video.thumbnail.file_id if sent.video.thumbnail else None
     except Exception as e:
         await message.answer(
             "⚠️ Videoni saqlash kanaliga yuborib bo'lmadi. "
@@ -380,7 +383,7 @@ async def admin_add_video(message: Message, state: FSMContext):
         )
         return
 
-    await state.update_data(video_file_id=storage_file_id)
+    await state.update_data(video_file_id=storage_file_id, poster_file_id=poster_file_id)
     await message.answer(
         "📝 Endi film haqida ma'lumot kiriting.\n\n"
         "Masalan:\n"
@@ -403,6 +406,7 @@ async def admin_add_info(message: Message, state: FSMContext):
     data = await state.get_data()
     code = data["code"]
     video_file_id = data["video_file_id"]
+    poster_file_id = data.get("poster_file_id")
     info = message.text
 
     add_movie(code, video_file_id, info)
@@ -413,22 +417,28 @@ async def admin_add_info(message: Message, state: FSMContext):
         parse_mode="HTML"
     )
 
-    # Filmni (poster/fon rasmi avtomatik, video o'zidan) e'lon kanaliga ham yuboramiz
+    # Kanalga e'lon - faqat fon rasmi (poster) + ma'lumot, videoning o'zi emas
     try:
-        await bot.send_video(
-            chat_id=CHANNEL_USERNAME,
-            video=video_file_id,
-            caption=info,
-            parse_mode="HTML"
-        )
+        if poster_file_id:
+            await bot.send_photo(
+                chat_id=CHANNEL_USERNAME,
+                photo=poster_file_id,
+                caption=info,
+                parse_mode="HTML"
+            )
+        else:
+            # Agar fon rasmi topilmasa (kamdan-kam holat), faqat matn sifatida yuboramiz
+            await bot.send_message(
+                chat_id=CHANNEL_USERNAME,
+                text=info,
+                parse_mode="HTML"
+            )
     except Exception as e:
         await message.answer(
             "⚠️ Film e'lon kanaliga yuborilmadi. Botning kanalga admin (post yuborish huquqi bilan) "
             f"qo'shilganini tekshiring.\n\nXato: {e}"
         )
-
-
-# --- Kino o'chirish jarayoni (FSM) ---
+ # --- Kino o'chirish jarayoni (FSM) ---
 @dp.callback_query(F.data == "admin_delete")
 async def admin_delete_start(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
@@ -443,6 +453,7 @@ async def admin_delete_code(message: Message, state: FSMContext):
     code = message.text.strip()
     deleted = delete_movie(code)
     await state.clear()
+
     if deleted:
         await message.answer(f"🗑 Kod <b>{code}</b> bo'yicha film o'chirildi.", parse_mode="HTML")
     else:
@@ -456,4 +467,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main()) 
+    asyncio.run(main())
