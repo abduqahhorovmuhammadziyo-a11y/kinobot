@@ -58,6 +58,30 @@ def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
 
+async def build_stats_text() -> str:
+    """Statistika matnini tayyorlaydi: bazadagi va Telegram'dagi haqiqiy sonlar"""
+    movies_total = count_movies()
+    users_total = count_users()
+
+    try:
+        channel_count = await bot.get_chat_member_count(CHANNEL_USERNAME)
+    except Exception:
+        channel_count = "—"
+
+    try:
+        group_count = await bot.get_chat_member_count(GROUP_USERNAME)
+    except Exception:
+        group_count = "—"
+
+    return (
+        "📊 <b>Statistika</b>\n\n"
+        f"🎬 Filmlar soni: <b>{movies_total}</b>\n"
+        f"👥 Bot foydalanuvchilari (bazada): <b>{users_total}</b>\n"
+        f"📢 Kanal obunachilari: <b>{channel_count}</b>\n"
+        f"👥 Guruh a'zolari: <b>{group_count}</b>"
+    )
+
+
 async def check_subscription(user_id: int) -> bool:
     """Foydalanuvchi kanal va guruhga obuna bo'lganini tekshiradi"""
     try:
@@ -106,6 +130,8 @@ def admin_menu_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="📊 Statistika", callback_data="admin_stats")],
         [InlineKeyboardButton(text="📢 Reklama yuborish", callback_data="admin_broadcast")],
     ])
+
+
 # Admin uchun pastda doim turadigan doimiy panel (/admin yozish shart emas)
 def admin_reply_panel() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
@@ -206,6 +232,7 @@ async def get_movie_by_code(message: Message):
     if not is_subscribed:
         await message.answer("🔔 Avval kanal va guruhga obuna bo'ling: /start", reply_markup=subscription_keyboard())
         return
+
     movie = get_movie(message.text.strip())
     if movie:
         await message.answer_video(
@@ -248,14 +275,7 @@ async def restart_command(message: Message, state: FSMContext):
 async def admin_stats(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
-    movies_total = count_movies()
-    users_total = count_users()
-    await callback.message.answer(
-        f"📊 <b>Statistika</b>\n\n"
-        f"🎬 Filmlar soni: <b>{movies_total}</b>\n"
-        f"👥 Foydalanuvchilar soni: <b>{users_total}</b>",
-        parse_mode="HTML"
-    )
+    await callback.message.answer(await build_stats_text(), parse_mode="HTML")
     await callback.answer()
 
 
@@ -280,14 +300,7 @@ async def panel_delete(message: Message, state: FSMContext):
 async def panel_stats(message: Message):
     if not is_admin(message.from_user.id):
         return
-    movies_total = count_movies()
-    users_total = count_users()
-    await message.answer(
-        f"📊 <b>Statistika</b>\n\n"
-        f"🎬 Filmlar soni: <b>{movies_total}</b>\n"
-        f"👥 Foydalanuvchilar soni: <b>{users_total}</b>",
-        parse_mode="HTML"
-    )
+    await message.answer(await build_stats_text(), parse_mode="HTML")
 
 
 @dp.message(F.text == "📢 Reklama yuborish", default_state)
@@ -310,7 +323,6 @@ async def panel_broadcast_send(message: Message, state: FSMContext):
     failed_count = 0
 
     status_msg = await message.answer(f"📤 Yuborilmoqda... (0/{len(users)})")
-
     for i, user_id in enumerate(users, start=1):
         try:
             await message.copy_to(chat_id=user_id)
@@ -328,6 +340,8 @@ async def panel_broadcast_send(message: Message, state: FSMContext):
         f"✔️ Muvaffaqiyatli: {sent_count}\n"
         f"❌ Yuborilmadi (bot bloklangan bo'lishi mumkin): {failed_count}"
     )
+
+
 @dp.callback_query(F.data == "admin_broadcast")
 async def admin_broadcast_callback(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
@@ -424,8 +438,6 @@ async def admin_add_info(message: Message, state: FSMContext):
             [InlineKeyboardButton(text="🚫 E'lon qilinmasin", callback_data="announce_skip")],
         ])
     )
-
-
 @dp.callback_query(F.data.startswith("announce_video:"))
 async def announce_as_video(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -437,7 +449,7 @@ async def announce_as_video(callback: CallbackQuery):
         return
     try:
         await bot.send_video(
-chat_id=CHANNEL_USERNAME,
+            chat_id=CHANNEL_USERNAME,
             video=movie["video_file_id"],
             caption=movie["info"],
             parse_mode="HTML"
