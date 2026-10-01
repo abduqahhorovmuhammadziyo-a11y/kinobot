@@ -23,7 +23,7 @@ dp = Dispatcher(storage=MemoryStorage())
 
 # ============ SOZLAMALAR ============
 CHANNEL_USERNAME = "@httpts_uzfilm"
-GROUP_USERNAME = "@rekuzfilm"
+GROUP_USERNAME = "@UZFILMu999"
 INSTAGRAM_URL = "https://www.instagram.com/uzfilm52"
 
 # Faqat shu ID admin panelga kira oladi
@@ -83,7 +83,9 @@ async def build_stats_text() -> str:
 
 
 async def check_subscription(user_id: int) -> bool:
-    """Foydalanuvchi kanal va guruhga obuna bo'lganini tekshiradi"""
+    """Foydalanuvchi kanal va guruhga obuna bo'lganini tekshiradi. Admin har doim ruxsat etiladi."""
+    if is_admin(user_id):
+        return True
     try:
         channel_member = await bot.get_chat_member(CHANNEL_USERNAME, user_id)
         group_member = await bot.get_chat_member(GROUP_USERNAME, user_id)
@@ -239,7 +241,7 @@ async def get_movie_by_code(message: Message):
             video=movie["video_file_id"],
             caption=movie["info"],
             parse_mode="HTML",
-            protect_content=True
+            protect_content=not is_admin(message.from_user.id)
         )
     else:
         await message.answer("❌ Bunday kodli film topilmadi.")
@@ -323,6 +325,7 @@ async def panel_broadcast_send(message: Message, state: FSMContext):
     failed_count = 0
 
     status_msg = await message.answer(f"📤 Yuborilmoqda... (0/{len(users)})")
+
     for i, user_id in enumerate(users, start=1):
         try:
             await message.copy_to(chat_id=user_id)
@@ -438,6 +441,8 @@ async def admin_add_info(message: Message, state: FSMContext):
             [InlineKeyboardButton(text="🚫 E'lon qilinmasin", callback_data="announce_skip")],
         ])
     )
+
+
 @dp.callback_query(F.data.startswith("announce_video:"))
 async def announce_as_video(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
