@@ -23,7 +23,7 @@ dp = Dispatcher(storage=MemoryStorage())
 
 # ============ SOZLAMALAR ============
 CHANNEL_USERNAME = "@httpts_uzfilm"
-GROUP_USERNAME = "@uzreklama"
+GROUP_USERNAME = "@rekuzfilm"
 INSTAGRAM_URL = "https://www.instagram.com/uzfilm52"
 
 # Faqat shu ID admin panelga kira oladi
