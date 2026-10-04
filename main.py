@@ -36,6 +36,18 @@ SERIES_STORAGE_CHANNEL_ID = -1004449497780
 ADMIN_IDS = [8468558516]
 
 BOT_USERNAME = None
+
+# Tugma matnlari - bitta manbadan, klaviatura va filtr bir xil bo'lishi uchun
+BTN_ADD_MOVIE = "➕ Kino qo'shish"
+BTN_DEL_MOVIE = "🗑 Kino o'chirish"
+BTN_ADD_SERIES = "📺 Serial qo'shish"
+BTN_DEL_SERIES = "🗑 Serial o'chirish"
+BTN_ADD_EPISODE = "🎬 Qism qo'shish"
+BTN_DEL_EPISODE = "✂️ Qism o'chirish"
+BTN_STATS = "📊 Statistika"
+BTN_BROADCAST = "📢 Reklama yuborish"
+BTN_ORDER = "🎬 Kino buyurtma berish"
+BTN_ALL_MOVIES = "📂 Barcha kinolar"
 # =====================================
 
 
@@ -114,10 +126,10 @@ def subscription_keyboard() -> InlineKeyboardMarkup:
 def admin_reply_panel() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="➕ Kino qo'shish"), KeyboardButton(text="🗑 Kino o'chirish")],
-            [KeyboardButton(text="📺 Serial qo'shish"), KeyboardButton(text="🗑 Serial o'chirish")],
-            [KeyboardButton(text="🎬 Qism qo'shish"), KeyboardButton(text="✂️ Qism o'chirish")],
-            [KeyboardButton(text="📊 Statistika"), KeyboardButton(text="📢 Reklama yuborish")],
+            [KeyboardButton(text=BTN_ADD_MOVIE), KeyboardButton(text=BTN_DEL_MOVIE)],
+            [KeyboardButton(text=BTN_ADD_SERIES), KeyboardButton(text=BTN_DEL_SERIES)],
+            [KeyboardButton(text=BTN_ADD_EPISODE), KeyboardButton(text=BTN_DEL_EPISODE)],
+            [KeyboardButton(text=BTN_STATS), KeyboardButton(text=BTN_BROADCAST)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Admin panel"
@@ -127,8 +139,8 @@ def admin_reply_panel() -> ReplyKeyboardMarkup:
 def user_reply_panel() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="🎬 Kino buyurtma berish")],
-            [KeyboardButton(text="📂 Barcha kinolar")],
+            [KeyboardButton(text=BTN_ORDER)],
+            [KeyboardButton(text=BTN_ALL_MOVIES)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Kino yoki serial kodini kiriting..."
@@ -168,7 +180,6 @@ async def send_series_card(chat_id: int, code: str):
 
 
 async def deliver_content_private(chat_id: int, code: str, user_id: int):
-    """Shaxsiy chatda kino yoki serialni to'liq yetkazib beradi"""
     movie = get_movie(code)
     if movie:
         await bot.send_video(
@@ -227,19 +238,6 @@ async def start_handler(message: Message):
         await message.answer("Pastdagi tugmalardan ham foydalanishingiz mumkin 👇", reply_markup=user_reply_panel())
 
 
-@dp.my_chat_member()
-async def track_block_status(event: ChatMemberUpdated):
-    """Foydalanuvchi botni bloklasa/blokdan chiqarsa - bazani avtomatik yangilaydi"""
-    if event.chat.type != "private":
-        return
-    new_status = event.new_chat_member.status
-    if new_status == "kicked":
-        remove_user(event.chat.id)
-        print(f"Foydalanuvchi {event.chat.id} botni bloklagani uchun bazadan o'chirildi.")
-    elif new_status == "member":
-        add_user(event.chat.id)
-
-
 @dp.callback_query(F.data == "check_sub")
 async def check_sub_callback(callback: CallbackQuery):
     if await check_subscription(callback.from_user.id):
@@ -248,7 +246,7 @@ async def check_sub_callback(callback: CallbackQuery):
         await callback.answer("❌ Siz hali barcha kanallarga obuna bo'lmagansiz!", show_alert=True)
 
 
-@dp.message(F.text == "🎬 Kino buyurtma berish", default_state)
+@dp.message(F.text == BTN_ORDER, default_state)
 async def order_button(message: Message):
     if not await check_subscription(message.from_user.id):
         await message.answer("🔔 Avval kanallarga obuna bo'ling: /start", reply_markup=subscription_keyboard())
@@ -261,7 +259,7 @@ async def order_button(message: Message):
     )
 
 
-@dp.message(F.text == "📂 Barcha kinolar", default_state)
+@dp.message(F.text == BTN_ALL_MOVIES, default_state)
 async def all_movies_button(message: Message):
     if not await check_subscription(message.from_user.id):
         await message.answer("🔔 Avval kanallarga obuna bo'ling: /start", reply_markup=subscription_keyboard())
@@ -291,7 +289,7 @@ async def get_content_by_code_group(message: Message):
     series = get_series(code)
 
     if not movie and not series:
-        return  # guruhda keraksiz xabar bermaymiz
+        return
 
     poster = movie["poster_file_id"] if movie else series["poster_file_id"]
     info = movie["info"] if movie else series["info"]
@@ -350,7 +348,7 @@ async def restart_command(message: Message, state: FSMContext):
 
 
 # ============ ADMIN: KINO QO'SHISH ============
-@dp.message(F.text == "➕ Kino qo'shish", default_state)
+@dp.message(F.text == BTN_ADD_MOVIE, default_state)
 async def add_movie_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
@@ -411,7 +409,7 @@ async def add_movie_info(message: Message, state: FSMContext):
     await message.answer("📢 Kanalga qanday e'lon qilaylik?", reply_markup=announce_choice_keyboard("movie", data["code"]))
 
 
-@dp.message(F.text == "🗑 Kino o'chirish", default_state)
+@dp.message(F.text == BTN_DEL_MOVIE, default_state)
 async def delete_movie_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
@@ -431,7 +429,7 @@ async def delete_movie_code(message: Message, state: FSMContext):
 
 
 # ============ ADMIN: SERIAL QO'SHISH ============
-@dp.message(F.text == "📺 Serial qo'shish", default_state)
+@dp.message(F.text == BTN_ADD_SERIES, default_state)
 async def add_series_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
@@ -551,7 +549,7 @@ async def add_series_info(message: Message, state: FSMContext):
     await message.answer("📢 Kanalga qanday e'lon qilaylik?", reply_markup=announce_choice_keyboard("series", data["code"]))
 
 
-@dp.message(F.text == "🗑 Serial o'chirish", default_state)
+@dp.message(F.text == BTN_DEL_SERIES, default_state)
 async def delete_series_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
@@ -571,7 +569,7 @@ async def delete_series_code(message: Message, state: FSMContext):
 
 
 # ============ ADMIN: QISM QO'SHISH / O'CHIRISH ============
-@dp.message(F.text == "🎬 Qism qo'shish", default_state)
+@dp.message(F.text == BTN_ADD_EPISODE, default_state)
 async def add_episode_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
@@ -631,7 +629,7 @@ async def add_episode_video_wrong(message: Message):
     await message.answer("⚠️ Iltimos, video fayl yuboring.")
 
 
-@dp.message(F.text == "✂️ Qism o'chirish", default_state)
+@dp.message(F.text == BTN_DEL_EPISODE, default_state)
 async def delete_episode_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
@@ -712,7 +710,8 @@ async def announce_video_receive(message: Message, state: FSMContext):
 
     deep_link = f"https://t.me/{BOT_USERNAME}?start={code}"
     label = "Filmni" if content_type == "movie" else "Serialni"
-    share_url = f"https://t.me/share/url?url={deep_link}&text=🎬 {code}-kodli {'filmni' if content_type=='movie' else 'serialni'} ko'ring!"
+    text_word = "filmni" if content_type == "movie" else "serialni"
+    share_url = f"https://t.me/share/url?url={deep_link}&text=🎬 {code}-kodli {text_word} ko'ring!"
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"🎬 {label} tomosha qilish", url=deep_link)],
         [InlineKeyboardButton(text="📤 Ulashish", url=share_url)]
@@ -745,7 +744,8 @@ async def announce_photo(callback: CallbackQuery):
 
     deep_link = f"https://t.me/{BOT_USERNAME}?start={code}"
     label = "Filmni" if content_type == "movie" else "Serialni"
-    share_url = f"https://t.me/share/url?url={deep_link}&text=🎬 {code}-kodli {'filmni' if content_type=='movie' else 'serialni'} ko'ring!"
+    text_word = "filmni" if content_type == "movie" else "serialni"
+    share_url = f"https://t.me/share/url?url={deep_link}&text=🎬 {code}-kodli {text_word} ko'ring!"
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"🎬 {label} tomosha qilish", url=deep_link)],
         [InlineKeyboardButton(text="📤 Ulashish", url=share_url)]
@@ -771,7 +771,7 @@ async def announce_skip(callback: CallbackQuery):
 
 
 # ============ STATISTIKA ============
-@dp.message(F.text == "📊 Statistika", default_state)
+@dp.message(F.text == BTN_STATS, default_state)
 async def panel_stats(message: Message):
     if not is_admin(message.from_user.id):
         return
@@ -796,13 +796,11 @@ async def panel_stats(message: Message):
 
 
 # ============ REKLAMA (BROADCAST) ============
-@dp.message(F.text == "📢 Reklama yuborish", default_state)
+@dp.message(F.text == BTN_BROADCAST, default_state)
 async def broadcast_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
-    await message.answer(
-        "📢 Yubormoqchi bo'lgan xabaringizni yuboring (matn, rasm yoki video)."
-    )
+    await message.answer("📢 Yubormoqchi bo'lgan xabaringizni yuboring (matn, rasm yoki video).")
     await state.set_state(Broadcast.waiting_content)
 
 
@@ -819,7 +817,6 @@ async def broadcast_send(message: Message, state: FSMContext):
             sent_count += 1
         except Exception:
             failed_count += 1
-            # Yuborib bo'lmasa (bloklagan, o'chirgan va h.k.) - bazadan tozalaymiz
             remove_user(user_id)
         if i % 20 == 0:
             await status_msg.edit_text(f"📤 Yuborilmoqda... ({i}/{len(users)})")
@@ -828,6 +825,18 @@ async def broadcast_send(message: Message, state: FSMContext):
     await status_msg.edit_text(
         f"✅ Reklama yuborildi!\n\n✔️ Muvaffaqiyatli: {sent_count}\n❌ Yuborilmadi: {failed_count}"
     )
+
+
+# ============ BLOKLANGANLARNI KUZATISH ============
+@dp.my_chat_member()
+async def track_block_status(event: ChatMemberUpdated):
+    if event.chat.type != "private":
+        return
+    new_status = event.new_chat_member.status
+    if new_status == "kicked":
+        remove_user(event.chat.id)
+    elif new_status == "member":
+        add_user(event.chat.id)
 
 
 async def main():
