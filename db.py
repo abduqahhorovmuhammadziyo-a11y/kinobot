@@ -15,12 +15,18 @@ def init_db():
     cur.execute("""
         CREATE TABLE IF NOT EXISTS movies (
             code TEXT PRIMARY KEY,
-            poster_file_id TEXT,
             video_file_id TEXT NOT NULL,
             info TEXT NOT NULL,
             added_date TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
+
+    # Eski bazada "movies" jadvali poster_file_id ustunisiz yaratilgan bo'lishi mumkin -
+    # shuning uchun mavjud ustunlarni tekshirib, yetishmasa qo'shib qo'yamiz (migratsiya)
+    cur.execute("PRAGMA table_info(movies)")
+    existing_columns = [row[1] for row in cur.fetchall()]
+    if "poster_file_id" not in existing_columns:
+        cur.execute("ALTER TABLE movies ADD COLUMN poster_file_id TEXT")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS series (
