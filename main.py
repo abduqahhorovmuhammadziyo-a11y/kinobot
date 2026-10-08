@@ -28,6 +28,8 @@ dp = Dispatcher(storage=MemoryStorage())
 # ============ SOZLAMALAR ============
 CHANNEL_1 = "@httpts_uzfilm"
 CHANNEL_2 = "@rekuzfilm"
+CHANNEL_3_ID = -1002468619424  # private kanal - faqat ID orqali tekshiriladi
+CHANNEL_3_INVITE_LINK = "https://t.me/+Y1nz2K6LcsU1NWFi"
 ANNOUNCE_CHANNEL = "@httpts_uzfilm"
 
 MOVIE_STORAGE_CHANNEL_ID = -1004476807027
@@ -109,7 +111,12 @@ async def check_subscription(user_id: int) -> bool:
     try:
         m1 = await bot.get_chat_member(CHANNEL_1, user_id)
         m2 = await bot.get_chat_member(CHANNEL_2, user_id)
-        return m1.status not in ("left", "kicked") and m2.status not in ("left", "kicked")
+        m3 = await bot.get_chat_member(CHANNEL_3_ID, user_id)
+        return (
+            m1.status not in ("left", "kicked")
+            and m2.status not in ("left", "kicked")
+            and m3.status not in ("left", "kicked")
+        )
     except Exception as e:
         print(f"Obunani tekshirishda xato: {e}")
         return False
@@ -119,6 +126,7 @@ def subscription_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📢 1-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_1.lstrip('@')}")],
         [InlineKeyboardButton(text="📢 2-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_2.lstrip('@')}")],
+        [InlineKeyboardButton(text="📢 3-kanalga obuna bo'lish", url=CHANNEL_3_INVITE_LINK)],
         [InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")]
     ])
 
@@ -187,7 +195,7 @@ async def deliver_content_private(chat_id: int, code: str, user_id: int):
             video=movie["video_file_id"],
             caption=movie["info"],
             parse_mode="HTML",
-            protect_content=not is_admin(user_id)
+            protect_content=False
         )
         return
 
@@ -317,12 +325,11 @@ async def send_season_episodes(callback: CallbackQuery):
         return
     await callback.answer(f"📥 {len(episodes)} ta qism yuborilmoqda...")
     await callback.message.answer(f"📺 <b>{season}-mavsum</b> — {len(episodes)} ta qism:", parse_mode="HTML")
-    is_adm = is_admin(callback.from_user.id)
     for ep in episodes:
         await callback.message.answer_video(
             video=ep["video_file_id"],
             caption=f"📺 {season}-mavsum | 🎬 {ep['episode_number']}-qism",
-            protect_content=not is_adm
+            protect_content=False
         )
 
 
