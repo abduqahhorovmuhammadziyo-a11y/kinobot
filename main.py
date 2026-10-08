@@ -27,7 +27,7 @@ dp = Dispatcher(storage=MemoryStorage())
 
 # ============ SOZLAMALAR ============
 CHANNEL_1 = "@httpts_uzfilm"
-CHANNEL_2 = "@rekuzfilm"
+CHANNEL_2 = "@+Y1nz2K6LcsU1NWFi"
 ANNOUNCE_CHANNEL = "@httpts_uzfilm"
 
 MOVIE_STORAGE_CHANNEL_ID = -1004476807027
