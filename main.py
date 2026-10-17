@@ -3,6 +3,7 @@ import os
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command, CommandObject
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import (
     Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery,
     ReplyKeyboardMarkup, KeyboardButton, ChatMemberUpdated
@@ -16,6 +17,7 @@ from db import (
     add_movie, get_movie, delete_movie, count_movies,
     add_series, get_series, delete_series, count_series,
     add_episode, get_episodes, get_episodes_count, get_next_episode_number, delete_episode,
+    set_seasons_count, delete_season, clear_season_episodes,
     add_user, get_all_users, count_users, remove_user
 )
 
@@ -28,8 +30,8 @@ dp = Dispatcher(storage=MemoryStorage())
 # ============ SOZLAMALAR ============
 CHANNEL_1 = "@httpts_uzfilm"
 CHANNEL_2 = "@rekuzfilm"
-CHANNEL_3_ID = -1002468619424  # private kanal - faqat ID orqali tekshiriladi
-CHANNEL_3_INVITE_LINK = "https://t.me/+Y1nz2K6LcsU1NWFi"
+# Qo'shimcha kanal - faqat tugma sifatida ko'rsatiladi, obuna TEKSHIRILMAYDI
+EXTRA_CHANNEL_URL = "https://t.me/Graf_noll"
 ANNOUNCE_CHANNEL = "@httpts_uzfilm"
 
 MOVIE_STORAGE_CHANNEL_ID = -1004476807027
@@ -39,6 +41,11 @@ ADMIN_IDS = [8468558516]
 
 BOT_USERNAME = None
 
+# Admin yuborgan qismlar vaqtincha shu yerda yig'iladi: {user_id: [(message_id, file_id), ...]}
+PENDING_EPISODES = {}
+# Hozir saqlanayotgan adminlar (tugma ikki marta bosilmasligi uchun)
+SAVING_USERS = set()
+
 # Tugma matnlari - bitta manbadan, klaviatura va filtr bir xil bo'lishi uchun
 BTN_ADD_MOVIE = "➕ Kino qo'shish"
 BTN_DEL_MOVIE = "🗑 Kino o'chirish"
@@ -46,6 +53,10 @@ BTN_ADD_SERIES = "📺 Serial qo'shish"
 BTN_DEL_SERIES = "🗑 Serial o'chirish"
 BTN_ADD_EPISODE = "🎬 Qism qo'shish"
 BTN_DEL_EPISODE = "✂️ Qism o'chirish"
+BTN_ADD_SEASON = "➕ Mavsum qo'shish"
+BTN_DEL_SEASON = "➖ Mavsum o'chirish"
+BTN_SERIES_MENU = "📺 Serial"
+BTN_BACK = "⬅️ Orqaga"
 BTN_STATS = "📊 Statistika"
 BTN_BROADCAST = "📢 Reklama yuborish"
 BTN_ORDER = "🎬 Kino buyurtma berish"
@@ -67,7 +78,6 @@ class DeleteMovie(StatesGroup):
 class AddSeries(StatesGroup):
     waiting_code = State()
     waiting_seasons_count = State()
-    waiting_episodes_count = State()
     waiting_episode_video = State()
     waiting_poster = State()
     waiting_info = State()
@@ -87,6 +97,17 @@ class DeleteEpisode(StatesGroup):
     waiting_code = State()
     waiting_season = State()
     waiting_episode = State()
+
+
+class AddSeason(StatesGroup):
+    waiting_code = State()
+    waiting_video = State()
+
+
+class DeleteSeason(StatesGroup):
+    waiting_code = State()
+    waiting_season = State()
+    waiting_confirm = State()
 
 
 class AnnouncePromo(StatesGroup):
@@ -111,12 +132,7 @@ async def check_subscription(user_id: int) -> bool:
     try:
         m1 = await bot.get_chat_member(CHANNEL_1, user_id)
         m2 = await bot.get_chat_member(CHANNEL_2, user_id)
-        m3 = await bot.get_chat_member(CHANNEL_3_ID, user_id)
-        return (
-            m1.status not in ("left", "kicked")
-            and m2.status not in ("left", "kicked")
-            and m3.status not in ("left", "kicked")
-        )
+        return m1.status not in ("left", "kicked") and m2.status not in ("left", "kicked")
     except Exception as e:
         print(f"Obunani tekshirishda xato: {e}")
         return False
@@ -126,7 +142,7 @@ def subscription_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📢 1-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_1.lstrip('@')}")],
         [InlineKeyboardButton(text="📢 2-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_2.lstrip('@')}")],
-        [InlineKeyboardButton(text="📢 3-kanalga obuna bo'lish", url=CHANNEL_3_INVITE_LINK)],
+        [InlineKeyboardButton(text="📢 3-kanalga obuna bo'lish", url=EXTRA_CHANNEL_URL)],
         [InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")]
     ])
 
@@ -135,12 +151,24 @@ def admin_reply_panel() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_ADD_MOVIE), KeyboardButton(text=BTN_DEL_MOVIE)],
-            [KeyboardButton(text=BTN_ADD_SERIES), KeyboardButton(text=BTN_DEL_SERIES)],
-            [KeyboardButton(text=BTN_ADD_EPISODE), KeyboardButton(text=BTN_DEL_EPISODE)],
+            [KeyboardButton(text=BTN_SERIES_MENU)],
             [KeyboardButton(text=BTN_STATS), KeyboardButton(text=BTN_BROADCAST)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Admin panel"
+    )
+
+
+def series_reply_panel() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=BTN_ADD_SERIES), KeyboardButton(text=BTN_DEL_SERIES)],
+            [KeyboardButton(text=BTN_ADD_EPISODE), KeyboardButton(text=BTN_DEL_EPISODE)],
+            [KeyboardButton(text=BTN_ADD_SEASON), KeyboardButton(text=BTN_DEL_SEASON)],
+            [KeyboardButton(text=BTN_BACK)],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder="Serial bo'limi"
     )
 
 
@@ -346,6 +374,7 @@ async def admin_panel(message: Message):
 async def restart_command(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
+    PENDING_EPISODES.pop(message.from_user.id, None)
     current_state = await state.get_state()
     if current_state is None:
         await message.answer("ℹ️ Hozir hech qanday jarayon ketayotgani yo'q.")
@@ -435,11 +464,61 @@ async def delete_movie_code(message: Message, state: FSMContext):
         await message.answer(f"❌ Kod <b>{code}</b> bo'yicha kino topilmadi.", parse_mode="HTML")
 
 
+# ============ QISMLARNI YIG'ISH VA SAQLASH (umumiy yordamchilar) ============
+def finish_keyboard(callback_data: str, text: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=text, callback_data=callback_data)]
+    ])
+
+
+def buffer_video(user_id: int, message: Message) -> bool:
+    """Videoni vaqtincha yig'adi. Birinchi video bo'lsa True qaytaradi."""
+    buf = PENDING_EPISODES.setdefault(user_id, [])
+    buf.append((message.message_id, message.video.file_id))
+    return len(buf) == 1
+
+
+async def send_to_storage(file_id: str) -> str:
+    """Videoni maxfiy saqlash kanaliga yuboradi (Telegram cheklovlariga chidamli)"""
+    while True:
+        try:
+            sent = await bot.send_video(chat_id=SERIES_STORAGE_CHANNEL_ID, video=file_id)
+            return sent.video.file_id
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+
+
+async def save_pending_episodes(user_id: int, code: str, season: int, status_msg: Message):
+    """Yig'ilgan videolarni yuborilgan tartibda 1, 2, 3... qilib saqlaydi.
+    (saqlangan_soni, xato_matni yoki None) qaytaradi."""
+    items = sorted(PENDING_EPISODES.pop(user_id, []))  # message_id bo'yicha = yuborilgan tartib
+    total = len(items)
+    start_number = get_next_episode_number(code, season)
+    saved = 0
+    try:
+        for i, (_, file_id) in enumerate(items):
+            storage_file_id = await send_to_storage(file_id)
+            add_episode(code, season, start_number + i, storage_file_id)
+            saved += 1
+            if saved % 5 == 0 and saved != total:
+                try:
+                    await status_msg.edit_text(f"⏳ Saqlanmoqda... ({saved}/{total})")
+                except Exception:
+                    pass
+            await asyncio.sleep(1.2)
+    except Exception as e:
+        # Saqlanmay qolganlarini qaytarib qo'yamiz - qayta urinib ko'rish mumkin bo'lsin
+        PENDING_EPISODES[user_id] = items[saved:]
+        return saved, str(e)
+    return saved, None
+
+
 # ============ ADMIN: SERIAL QO'SHISH ============
 @dp.message(F.text == BTN_ADD_SERIES, default_state)
 async def add_series_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
+    PENDING_EPISODES.pop(message.from_user.id, None)
     await message.answer("📺 <b>SERIAL QO'SHISH</b>\n\n🔢 Serial kodini kiriting:", parse_mode="HTML")
     await state.set_state(AddSeries.waiting_code)
 
@@ -455,6 +534,15 @@ async def add_series_code(message: Message, state: FSMContext):
     await state.set_state(AddSeries.waiting_seasons_count)
 
 
+def season_upload_prompt(season: int) -> str:
+    return (
+        f"🎥 <b>{season}-mavsum</b>ning barcha qismlarini yuboring.\n\n"
+        "Bir nechta videoni belgilab birdaniga (albom qilib) yoki birin-ketin yuborishingiz mumkin — "
+        "bot ularni yuborilgan tartibda 1, 2, 3... deb raqamlaydi.\n\n"
+        "Hammasi yuklanib bo'lgach, chiqadigan «✅ Mavsumni yakunlash» tugmasini bosing."
+    )
+
+
 @dp.message(AddSeries.waiting_seasons_count)
 async def add_series_seasons_count(message: Message, state: FSMContext):
     if not message.text.strip().isdigit():
@@ -465,71 +553,71 @@ async def add_series_seasons_count(message: Message, state: FSMContext):
         await message.answer("⚠️ Kamida 1 ta mavsum bo'lishi kerak.")
         return
     await state.update_data(seasons_count=seasons_count, current_season=1)
-    await message.answer("🎬 <b>1-mavsum</b> uchun nechta qism bor?", parse_mode="HTML")
-    await state.set_state(AddSeries.waiting_episodes_count)
-
-
-@dp.message(AddSeries.waiting_episodes_count)
-async def add_series_episodes_count(message: Message, state: FSMContext):
-    if not message.text.strip().isdigit():
-        await message.answer("⚠️ Iltimos, faqat raqam kiriting.")
-        return
-    episodes_count = int(message.text.strip())
-    if episodes_count < 1:
-        await message.answer("⚠️ Kamida 1 ta qism bo'lishi kerak.")
-        return
-    data = await state.get_data()
-    season = data["current_season"]
-    await state.update_data(episodes_total=episodes_count, current_episode=1)
-    await message.answer(
-        f"🎥 Jami <b>{episodes_count}</b> ta qism bor ekan.\n\n"
-        f"Endi <b>{season}-mavsum</b>ning barcha video qismlarini birin-ketin yuboring:",
-        parse_mode="HTML"
-    )
+    PENDING_EPISODES.pop(message.from_user.id, None)
+    await message.answer(season_upload_prompt(1), parse_mode="HTML")
     await state.set_state(AddSeries.waiting_episode_video)
 
 
 @dp.message(AddSeries.waiting_episode_video, F.video)
 async def add_series_episode_video(message: Message, state: FSMContext):
-    data = await state.get_data()
-    code, season, episode = data["code"], data["current_season"], data["current_episode"]
-    episodes_total, seasons_total = data["episodes_total"], data["seasons_count"]
-
-    try:
-        sent = await bot.send_video(chat_id=SERIES_STORAGE_CHANNEL_ID, video=message.video.file_id)
-        storage_file_id = sent.video.file_id
-    except Exception as e:
-        await message.answer(f"⚠️ Videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
-        return
-
-    add_episode(code, season, episode, storage_file_id)
-
-    if episode < episodes_total:
-        await state.update_data(current_episode=episode + 1)
-        await message.answer(f"✅ {episode}-qism qabul qilindi ({episode}/{episodes_total})")
-        return
-
-    if season < seasons_total:
-        next_season = season + 1
-        await state.update_data(current_season=next_season)
+    is_first = buffer_video(message.from_user.id, message)
+    if is_first:
         await message.answer(
-            f"✅ {season}-mavsum to'liq saqlandi ({episodes_total} ta qism).\n\n"
-            f"🎬 <b>{next_season}-mavsum</b> uchun nechta qism bor?",
-            parse_mode="HTML"
+            "📥 Qismlar qabul qilinmoqda...\n\n"
+            "Barcha videolar chatda ko'ringach, pastdagi tugmani bosing:",
+            reply_markup=finish_keyboard("finish_season", "✅ Mavsumni yakunlash")
         )
-        await state.set_state(AddSeries.waiting_episodes_count)
-        return
-
-    await message.answer(
-        f"✅ {season}-mavsum to'liq saqlandi. Barcha mavsumlar yuklandi!\n\n"
-        "🖼 Endi serial posterini (fon rasmini) yuboring:"
-    )
-    await state.set_state(AddSeries.waiting_poster)
 
 
 @dp.message(AddSeries.waiting_episode_video)
 async def add_series_episode_video_wrong(message: Message):
     await message.answer("⚠️ Iltimos, video fayl yuboring.")
+
+
+@dp.callback_query(F.data == "finish_season", AddSeries.waiting_episode_video)
+async def finish_season(callback: CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    if not is_admin(user_id):
+        return
+    if user_id in SAVING_USERS:
+        await callback.answer("⏳ Hozir saqlanmoqda, kuting.", show_alert=True)
+        return
+    if not PENDING_EPISODES.get(user_id):
+        await callback.answer("❌ Hali video yuborilmadi.", show_alert=True)
+        return
+
+    data = await state.get_data()
+    code, season, seasons_total = data["code"], data["current_season"], data["seasons_count"]
+    total = len(PENDING_EPISODES[user_id])
+
+    await callback.answer()
+    SAVING_USERS.add(user_id)
+    try:
+        await callback.message.edit_text(f"⏳ {total} ta qism saqlanmoqda...")
+        saved, error = await save_pending_episodes(user_id, code, season, callback.message)
+    finally:
+        SAVING_USERS.discard(user_id)
+
+    if error:
+        await callback.message.edit_text(
+            f"⚠️ {saved} ta qism saqlandi, lekin xato yuz berdi:\n{error}\n\n"
+            "Saqlanmay qolgan videolar yig'ilgan, tugmani qayta bosib urinib ko'rishingiz mumkin.",
+            reply_markup=finish_keyboard("finish_season", "🔁 Qayta urinish")
+        )
+        return
+
+    await callback.message.edit_text(f"✅ {season}-mavsum saqlandi ({saved} ta qism).")
+
+    if season < seasons_total:
+        next_season = season + 1
+        await state.update_data(current_season=next_season)
+        await callback.message.answer(season_upload_prompt(next_season), parse_mode="HTML")
+        return
+
+    await callback.message.answer(
+        "✅ Barcha mavsumlar yuklandi!\n\n🖼 Endi serial posterini (fon rasmini) yuboring:"
+    )
+    await state.set_state(AddSeries.waiting_poster)
 
 
 @dp.message(AddSeries.waiting_poster, F.photo)
@@ -580,6 +668,7 @@ async def delete_series_code(message: Message, state: FSMContext):
 async def add_episode_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
+    PENDING_EPISODES.pop(message.from_user.id, None)
     await message.answer("🔢 Qaysi serialga qism qo'shmoqchisiz? Serial kodini kiriting:")
     await state.set_state(AddEpisode.waiting_code)
 
@@ -608,32 +697,70 @@ async def add_episode_season(message: Message, state: FSMContext):
         return
     next_ep = get_next_episode_number(data["code"], season)
     await state.update_data(season=season)
-    await message.answer(f"🎥 <b>{season}-mavsum, {next_ep}-qism</b> sifatida qo'shiladi. Videoni yuboring:", parse_mode="HTML")
+    PENDING_EPISODES.pop(message.from_user.id, None)
+    await message.answer(
+        f"🎥 Yangi qismlar <b>{season}-mavsum, {next_ep}-qismdan</b> boshlab qo'shiladi.\n\n"
+        "Videolarni birdaniga (albom qilib) yoki birin-ketin yuboring. "
+        "Hammasi yuklanib bo'lgach, chiqadigan «✅ Yakunlash» tugmasini bosing.",
+        parse_mode="HTML"
+    )
     await state.set_state(AddEpisode.waiting_video)
 
 
 @dp.message(AddEpisode.waiting_video, F.video)
 async def add_episode_video(message: Message, state: FSMContext):
-    data = await state.get_data()
-    code, season = data["code"], data["season"]
-    next_ep = get_next_episode_number(code, season)
-    try:
-        sent = await bot.send_video(chat_id=SERIES_STORAGE_CHANNEL_ID, video=message.video.file_id)
-        storage_file_id = sent.video.file_id
-    except Exception as e:
-        await message.answer(f"⚠️ Xato: {e}")
-        return
-    add_episode(code, season, next_ep, storage_file_id)
-    await message.answer(
-        f"✅ <b>{season}-mavsum, {next_ep}-qism</b> qo'shildi!\n\n"
-        "Yana qism qo'shish uchun video yuboring, yoki /restart bosing.",
-        parse_mode="HTML"
-    )
+    is_first = buffer_video(message.from_user.id, message)
+    if is_first:
+        await message.answer(
+            "📥 Qismlar qabul qilinmoqda...\n\n"
+            "Barcha videolar chatda ko'ringach, pastdagi tugmani bosing:",
+            reply_markup=finish_keyboard("finish_add_episodes", "✅ Yakunlash")
+        )
 
 
 @dp.message(AddEpisode.waiting_video)
 async def add_episode_video_wrong(message: Message):
     await message.answer("⚠️ Iltimos, video fayl yuboring.")
+
+
+@dp.callback_query(F.data == "finish_add_episodes", AddEpisode.waiting_video)
+async def finish_add_episodes(callback: CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    if not is_admin(user_id):
+        return
+    if user_id in SAVING_USERS:
+        await callback.answer("⏳ Hozir saqlanmoqda, kuting.", show_alert=True)
+        return
+    if not PENDING_EPISODES.get(user_id):
+        await callback.answer("❌ Hali video yuborilmadi.", show_alert=True)
+        return
+
+    data = await state.get_data()
+    code, season = data["code"], data["season"]
+    total = len(PENDING_EPISODES[user_id])
+    first_number = get_next_episode_number(code, season)
+
+    await callback.answer()
+    SAVING_USERS.add(user_id)
+    try:
+        await callback.message.edit_text(f"⏳ {total} ta qism saqlanmoqda...")
+        saved, error = await save_pending_episodes(user_id, code, season, callback.message)
+    finally:
+        SAVING_USERS.discard(user_id)
+
+    if error:
+        await callback.message.edit_text(
+            f"⚠️ {saved} ta qism saqlandi, lekin xato yuz berdi:\n{error}\n\n"
+            "Saqlanmay qolgan videolar yig'ilgan, tugmani qayta bosib urinib ko'rishingiz mumkin.",
+            reply_markup=finish_keyboard("finish_add_episodes", "🔁 Qayta urinish")
+        )
+        return
+
+    await state.clear()
+    last_number = first_number + saved - 1
+    await callback.message.edit_text(
+        f"✅ {season}-mavsumga {saved} ta qism qo'shildi ({first_number}-qismdan {last_number}-qismgacha)."
+    )
 
 
 @dp.message(F.text == BTN_DEL_EPISODE, default_state)
@@ -690,6 +817,202 @@ async def delete_episode_number(message: Message, state: FSMContext):
         await message.answer(f"✂️ {data['season']}-mavsum, {episode}-qism o'chirildi.")
     else:
         await message.answer("❌ Bunday qism topilmadi.")
+
+
+# ============ ADMIN: SERIAL BO'LIMI (ichki panel) ============
+@dp.message(F.text == BTN_SERIES_MENU, default_state)
+async def open_series_panel(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer(
+        "📺 <b>SERIAL BO'LIMI</b>\n\nKerakli amalni tanlang 👇",
+        reply_markup=series_reply_panel(), parse_mode="HTML"
+    )
+
+
+@dp.message(F.text == BTN_BACK, default_state)
+async def back_to_main_panel(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer("👑 <b>Admin panel</b>", reply_markup=admin_reply_panel(), parse_mode="HTML")
+
+
+# ============ ADMIN: MAVSUM QO'SHISH ============
+@dp.message(F.text == BTN_ADD_SEASON, default_state)
+async def add_season_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    PENDING_EPISODES.pop(message.from_user.id, None)
+    await message.answer("🔢 Qaysi serialga mavsum qo'shmoqchisiz? Serial kodini kiriting:")
+    await state.set_state(AddSeason.waiting_code)
+
+
+@dp.message(AddSeason.waiting_code)
+async def add_season_code(message: Message, state: FSMContext):
+    code = message.text.strip()
+    series = get_series(code)
+    if not series:
+        await message.answer(f"❌ Bu kodli ({code}) serial topilmadi. Boshqa kod kiriting:")
+        return
+    new_season = series["seasons_count"] + 1
+    # Oldingi yarim qolgan urinishdan qismlar qolgan bo'lsa, tozalab olamiz
+    clear_season_episodes(code, new_season)
+    PENDING_EPISODES.pop(message.from_user.id, None)
+    await state.update_data(code=code, new_season=new_season)
+    await message.answer(
+        f"Serialda hozir {series['seasons_count']} ta mavsum bor. "
+        f"Yangisi <b>{new_season}-mavsum</b> bo'ladi.\n\n" + season_upload_prompt(new_season),
+        parse_mode="HTML"
+    )
+    await state.set_state(AddSeason.waiting_video)
+
+
+@dp.message(AddSeason.waiting_video, F.video)
+async def add_season_video(message: Message):
+    if buffer_video(message.from_user.id, message):
+        await message.answer(
+            "📥 Qismlar qabul qilinmoqda...\n\n"
+            "Barcha videolar chatda ko'ringach, pastdagi tugmani bosing:",
+            reply_markup=finish_keyboard("finish_add_season", "✅ Mavsumni yakunlash")
+        )
+
+
+@dp.message(AddSeason.waiting_video)
+async def add_season_video_wrong(message: Message):
+    await message.answer("⚠️ Iltimos, video fayl yuboring.")
+
+
+@dp.callback_query(F.data == "finish_add_season", AddSeason.waiting_video)
+async def finish_add_season(callback: CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    if not is_admin(user_id):
+        return
+    if user_id in SAVING_USERS:
+        await callback.answer("⏳ Hozir saqlanmoqda, kuting.", show_alert=True)
+        return
+    if not PENDING_EPISODES.get(user_id):
+        await callback.answer("❌ Hali video yuborilmadi.", show_alert=True)
+        return
+
+    data = await state.get_data()
+    code, new_season = data["code"], data["new_season"]
+    total = len(PENDING_EPISODES[user_id])
+
+    await callback.answer()
+    SAVING_USERS.add(user_id)
+    try:
+        await callback.message.edit_text(f"⏳ {total} ta qism saqlanmoqda...")
+        saved, error = await save_pending_episodes(user_id, code, new_season, callback.message)
+    finally:
+        SAVING_USERS.discard(user_id)
+
+    if error:
+        await callback.message.edit_text(
+            f"⚠️ {saved} ta qism saqlandi, lekin xato yuz berdi:\n{error}\n\n"
+            "Saqlanmay qolgan videolar yig'ilgan, tugmani qayta bosib urinib ko'rishingiz mumkin.",
+            reply_markup=finish_keyboard("finish_add_season", "🔁 Qayta urinish")
+        )
+        return
+
+    # Qismlar to'liq saqlangandan keyingina mavsumlar sonini oshiramiz
+    set_seasons_count(code, new_season)
+    await state.clear()
+    await callback.message.edit_text(
+        f"✅ {new_season}-mavsum qo'shildi ({saved} ta qism).\n"
+        f"Serialda endi jami {new_season} ta mavsum bor."
+    )
+
+
+# ============ ADMIN: MAVSUM O'CHIRISH ============
+@dp.message(F.text == BTN_DEL_SEASON, default_state)
+async def delete_season_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer("🔢 Qaysi serialdan mavsum o'chirmoqchisiz? Serial kodini kiriting:")
+    await state.set_state(DeleteSeason.waiting_code)
+
+
+@dp.message(DeleteSeason.waiting_code)
+async def delete_season_code(message: Message, state: FSMContext):
+    code = message.text.strip()
+    series = get_series(code)
+    if not series:
+        await message.answer(f"❌ Bu kodli ({code}) serial topilmadi. Boshqa kod kiriting:")
+        return
+    seasons_count = series["seasons_count"]
+    if seasons_count < 2:
+        await state.clear()
+        await message.answer(
+            "⚠️ Bu serialda faqat 1 ta mavsum bor. Butun serialni o'chirish uchun "
+            "«🗑 Serial o'chirish» tugmasidan foydalaning."
+        )
+        return
+    lines = "\n".join(
+        f"{s}-mavsum — {get_episodes_count(code, s)} ta qism" for s in range(1, seasons_count + 1)
+    )
+    await state.update_data(code=code, seasons_count=seasons_count)
+    await message.answer(f"📅 Mavjud mavsumlar:\n{lines}\n\nQaysi mavsumni o'chirmoqchisiz? Raqamini kiriting:")
+    await state.set_state(DeleteSeason.waiting_season)
+
+
+@dp.message(DeleteSeason.waiting_season)
+async def delete_season_number(message: Message, state: FSMContext):
+    if not message.text.strip().isdigit():
+        await message.answer("⚠️ Iltimos, faqat raqam kiriting.")
+        return
+    season = int(message.text.strip())
+    data = await state.get_data()
+    code, seasons_count = data["code"], data["seasons_count"]
+    if season < 1 or season > seasons_count:
+        await message.answer(f"⚠️ Mavsum 1 dan {seasons_count} gacha bo'lishi kerak. Qayta kiriting:")
+        return
+
+    episodes_count = get_episodes_count(code, season)
+    shift_note = ""
+    if season < seasons_count:
+        shift_note = (
+            f"\n\nUndan keyingi mavsumlar bir raqamga suriladi "
+            f"(masalan, {season + 1}-mavsum {season}-mavsum bo'ladi)."
+        )
+    await state.update_data(season=season)
+    await message.answer(
+        f"⚠️ <b>{season}-mavsum</b> ({episodes_count} ta qism) o'chiriladi.{shift_note}\n\nTasdiqlaysizmi?",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Ha, o'chirish", callback_data="del_season_yes")],
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="del_season_no")],
+        ])
+    )
+    await state.set_state(DeleteSeason.waiting_confirm)
+
+
+@dp.callback_query(F.data == "del_season_yes", DeleteSeason.waiting_confirm)
+async def delete_season_yes(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    data = await state.get_data()
+    code, season, seasons_count = data["code"], data["season"], data["seasons_count"]
+    removed = delete_season(code, season)
+    await state.clear()
+    await callback.message.edit_text(
+        f"🗑 {season}-mavsum o'chirildi ({removed} ta qism).\n"
+        f"Serialda endi {seasons_count - 1} ta mavsum bor."
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "del_season_no", DeleteSeason.waiting_confirm)
+async def delete_season_no(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await state.clear()
+    await callback.message.edit_text("❌ Bekor qilindi. Hech narsa o'chirilmadi.")
+    await callback.answer()
+
+
+@dp.message(DeleteSeason.waiting_confirm)
+async def delete_season_confirm_wrong(message: Message):
+    await message.answer("⚠️ Iltimos, yuqoridagi tugmalardan birini bosing (yoki /restart).")
 
 
 # ============ REKLAMA (E'LON) TANLOVI ============
