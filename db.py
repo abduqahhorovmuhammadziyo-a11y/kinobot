@@ -206,6 +206,51 @@ def get_episodes_count(series_code: str, season_number: int) -> int:
     return count
 
 
+def set_seasons_count(series_code: str, seasons_count: int):
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("UPDATE series SET seasons_count = ? WHERE code = ?", (seasons_count, series_code))
+    conn.commit()
+    conn.close()
+
+
+def clear_season_episodes(series_code: str, season_number: int) -> int:
+    """Mavsumdagi barcha qismlarni o'chiradi (boshqa mavsumlarga tegmaydi). O'chirilgan sonni qaytaradi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "DELETE FROM episodes WHERE series_code = ? AND season_number = ?",
+        (series_code, season_number)
+    )
+    removed = cur.rowcount
+    conn.commit()
+    conn.close()
+    return removed
+
+
+def delete_season(series_code: str, season_number: int) -> int:
+    """Mavsumni barcha qismlari bilan o'chiradi, undan keyingi mavsumlarni bir raqamga suradi
+    va serialdagi mavsumlar sonini kamaytiradi. O'chirilgan qismlar sonini qaytaradi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "DELETE FROM episodes WHERE series_code = ? AND season_number = ?",
+        (series_code, season_number)
+    )
+    removed = cur.rowcount
+    cur.execute(
+        "UPDATE episodes SET season_number = season_number - 1 WHERE series_code = ? AND season_number > ?",
+        (series_code, season_number)
+    )
+    cur.execute(
+        "UPDATE series SET seasons_count = seasons_count - 1 WHERE code = ? AND seasons_count > 0",
+        (series_code,)
+    )
+    conn.commit()
+    conn.close()
+    return removed
+
+
 # ============ FOYDALANUVCHILAR ============
 def add_user(user_id: int):
     conn = sqlite3.connect(DB_NAME)
