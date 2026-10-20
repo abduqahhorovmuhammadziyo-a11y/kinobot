@@ -30,8 +30,9 @@ dp = Dispatcher(storage=MemoryStorage())
 # ============ SOZLAMALAR ============
 CHANNEL_1 = "@httpts_uzfilm"
 CHANNEL_2 = "@rekuzfilm"
-# Qo'shimcha kanal - faqat tugma sifatida ko'rsatiladi, obuna TEKSHIRILMAYDI
-EXTRA_CHANNEL_URL = "https://t.me/Graf_noll"
+# 3-kanal: tekshirish uchun bot shu kanalda ADMIN bo'lishi shart
+CHANNEL_3 = "@Graf_noll"
+CHANNEL_3_URL = "https://t.me/Graf_noll"
 ANNOUNCE_CHANNEL = "@httpts_uzfilm"
 
 MOVIE_STORAGE_CHANNEL_ID = -1004476807027
@@ -132,17 +133,28 @@ async def check_subscription(user_id: int) -> bool:
     try:
         m1 = await bot.get_chat_member(CHANNEL_1, user_id)
         m2 = await bot.get_chat_member(CHANNEL_2, user_id)
-        return m1.status not in ("left", "kicked") and m2.status not in ("left", "kicked")
+        if m1.status in ("left", "kicked") or m2.status in ("left", "kicked"):
+            return False
     except Exception as e:
         print(f"Obunani tekshirishda xato: {e}")
         return False
+
+    # 3-kanal. Bot u yerda admin bo'lmasa a'zolikni tekshirib bo'lmaydi;
+    # shunda hech kimni to'smaymiz (aks holda barcha foydalanuvchilar bloklanib qolardi).
+    try:
+        m3 = await bot.get_chat_member(CHANNEL_3, user_id)
+        if m3.status in ("left", "kicked"):
+            return False
+    except Exception as e:
+        print(f"3-kanalni tekshirib bo'lmadi (bot u yerda admin emasmi?): {e}")
+    return True
 
 
 def subscription_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📢 1-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_1.lstrip('@')}")],
         [InlineKeyboardButton(text="📢 2-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_2.lstrip('@')}")],
-        [InlineKeyboardButton(text="📢 3-kanalga obuna bo'lish", url=EXTRA_CHANNEL_URL)],
+        [InlineKeyboardButton(text="📢 3-kanalga obuna bo'lish", url=CHANNEL_3_URL)],
         [InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")]
     ])
 
