@@ -111,6 +111,12 @@ def init_db():
             cur.execute(f"ALTER TABLE {table} ADD COLUMN premium_level INTEGER NOT NULL DEFAULT 0")
             # eski premium kontent -> 1-daraja (Standart): barcha pullik tariflar ko'ra oladi
             cur.execute(f"UPDATE {table} SET premium_level = 1 WHERE is_premium = 1")
+    cur.execute("PRAGMA table_info(movies)")
+    if "hd_video_file_id" not in [row[1] for row in cur.fetchall()]:
+        cur.execute("ALTER TABLE movies ADD COLUMN hd_video_file_id TEXT")
+    # kontent turi endi ikkita: oddiy (0) va premium (1)
+    for table in ("movies", "series"):
+        cur.execute(f"UPDATE {table} SET premium_level = 1 WHERE premium_level > 1")
     cur.execute("PRAGMA table_info(ad_gate)")
     if "enabled" not in [row[1] for row in cur.fetchall()]:
         cur.execute("ALTER TABLE ad_gate ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
@@ -119,15 +125,16 @@ def init_db():
 
 
 # ============ FILMLAR ============
-def add_movie(code: str, poster_file_id: str, video_file_id: str, info: str, premium_level: int = 0):
-    """premium_level: 0 - oddiy, 1 - Standart, 2 - VIP, 3 - Ultra"""
-    level = int(premium_level)
+def add_movie(code: str, poster_file_id: str, video_file_id: str, info: str, premium_level: int = 0,
+              hd_video_file_id: str = None):
+    """premium_level: 0 - oddiy, 1 - premium. hd_video_file_id - 1080p versiya (ixtiyoriy)"""
+    level = 1 if int(premium_level) > 0 else 0
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute(
-        "INSERT OR REPLACE INTO movies (code, poster_file_id, video_file_id, info, is_premium, premium_level) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (code, poster_file_id, video_file_id, info, 1 if level > 0 else 0, level)
+        "INSERT OR REPLACE INTO movies (code, poster_file_id, video_file_id, info, is_premium, premium_level, "
+        "hd_video_file_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (code, poster_file_id, video_file_id, info, level, level, hd_video_file_id)
     )
     conn.commit()
     conn.close()
@@ -136,13 +143,49 @@ def add_movie(code: str, poster_file_id: str, video_file_id: str, info: str, pre
 def get_movie(code: str):
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
-    cur.execute("SELECT code, poster_file_id, video_file_id, info, premium_level FROM movies WHERE code = ?", (code,))
+    cur.execute(
+        "SELECT code, poster_file_id, video_file_id, info, premium_level, hd_video_file_id FROM movies WHERE code = ?",
+        (code,)
+    )
     row = cur.fetchone()
     conn.close()
     if row:
         return {"code": row[0], "poster_file_id": row[1], "video_file_id": row[2], "info": row[3],
-                "premium_level": row[4], "is_premium": row[4] > 0}
+                "premium_level": row[4], "is_premium": row[4] > 0, "hd_video_file_id": row[5]}
     return None
+
+
+def set_movie_hd(code: str, hd_video_file_id: str) -> bool:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("UPDATE movies SET hd_video_file_id = ? WHERE code = ?", (hd_video_file_id, code))
+    changed = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
+
+
+def get_movies_without_hd(limit: int = 60):
+    """1080p versiyasi yo'q kinolar kodlari (yangilari birinchi)"""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT code FROM movies WHERE hd_video_file_id IS NULL OR hd_video_file_id = '' "
+        "ORDER BY rowid DESC LIMIT ?",
+        (limit,)
+    )
+    codes = [row[0] for row in cur.fetchall()]
+    conn.close()
+    return codes
+
+
+def count_movies_without_hd() -> int:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM movies WHERE hd_video_file_id IS NULL OR hd_video_file_id = ''")
+    count = cur.fetchone()[0]
+    conn.close()
+    return count
 
 
 def delete_movie(code: str) -> bool:
@@ -166,8 +209,8 @@ def count_movies() -> int:
 
 # ============ SERIALLAR ============
 def add_series(code: str, poster_file_id: str, info: str, seasons_count: int, premium_level: int = 0):
-    """premium_level: 0 - oddiy, 1 - Standart, 2 - VIP, 3 - Ultra"""
-    level = int(premium_level)
+    """premium_level: 0 - oddiy, 1 - premium"""
+    level = 1 if int(premium_level) > 0 else 0
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute(
@@ -422,7 +465,7 @@ def set_content_level(kind: str, code: str, level: int) -> bool:
     table = {"movie": "movies", "series": "series"}.get(kind)
     if table is None:
         raise ValueError("kind 'movie' yoki 'series' bo'lishi kerak")
-    level = int(level)
+    level = 1 if int(level) > 0 else 0
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute(
