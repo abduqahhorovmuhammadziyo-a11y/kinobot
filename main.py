@@ -1,6 +1,5 @@
 import asyncio
 import os
-import time
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
@@ -14,6 +13,7 @@ from aiogram.types import (
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup, default_state
 from aiogram.fsm.storage.memory import MemoryStorage
+
 from db import (
     init_db,
     add_movie, get_movie, delete_movie, count_movies,
@@ -22,15 +22,13 @@ from db import (
     set_seasons_count, delete_season, clear_season_episodes,
     add_user, get_all_users, count_users, remove_user,
     get_premium_expiry, is_premium_active, grant_premium, revoke_premium,
-    count_active_premium, get_active_premium_ids,
-    get_payments_summary, set_content_level, get_premium_tier, get_premium_info, count_active_by_tier,
-    create_payment_request, count_pending_requests, count_approved_requests,
-    approve_payment_request, reject_payment_request,
-    get_ad, set_ad, has_passed_ad, mark_ad_passed, count_ad_passed
+    count_active_premium, get_active_premium_ids, process_premium_payment,
+    get_payments_summary, set_content_premium
 )
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
+
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
@@ -41,27 +39,16 @@ CHANNEL_2 = "@rekuzfilm"
 CHANNEL_3 = "@Graf_noll"
 CHANNEL_3_URL = "https://t.me/Graf_noll"
 ANNOUNCE_CHANNEL = "@httpts_uzfilm"
+
 MOVIE_STORAGE_CHANNEL_ID = -1004476807027
 SERIES_STORAGE_CHANNEL_ID = -1004449497780
+
 ADMIN_IDS = [8468558516]
 
 # ============ PREMIUM SOZLAMALARI ============
-PREMIUM_DAYS = 30  # har bir tarif muddati (kun)
-# Tariflar: daraja -> ma'lumot. Narxlarni (so'mda) shu yerdan o'zgartiring
-PREMIUM_TIERS = {
-    1: {"name": "Standart", "emoji": "🥉", "price": 9000, "desc": "Standart kontentlarni ko'rish"},
-    2: {"name": "VIP", "emoji": "🥈", "price": 15000, "desc": "Standart + VIP kontentlarni ko'rish"},
-    3: {"name": "Ultra", "emoji": "👑", "price": 29000, "desc": "Barcha kontentlarni ko'rish"},
-}
-# Kontent darajalari: 0 - hamma uchun, 1..3 - shu va undan yuqori tarif uchun
-CONTENT_LEVEL_NAMES = {0: "🆓 Oddiy", 1: "🥉 Standart", 2: "🥈 VIP", 3: "👑 Ultra"}
-CARD_NUMBER = "5614 6818 5824 2039"
-CARD_OWNER = ""  # karta egasining ismi (ixtiyoriy; bo'sh qoldirsangiz ko'rsatilmaydi)
+PREMIUM_PRICE_STARS = 100  # 30 kunlik premium narxi (Telegram Stars). Xohlagan narxingizga o'zgartiring
+PREMIUM_DAYS = 30
 PAYSUPPORT_MARKER = "🆘 To'lov bo'yicha murojaat"
-
-# ============ KIRISH REKLAMASI SOZLAMALARI ============
-AD_MIN_SECONDS = 15   # reklama postiga o'tgandan keyin tasdiqlash uchun minimal kutish
-AD_OPENED = {}        # {user_id: vaqt}
 
 BOT_USERNAME = None
 
@@ -89,7 +76,6 @@ BTN_TOGGLE_CONTENT = "🔁 Kontent turini o'zgartirish"
 BTN_PREMIUM_USER = "💎 Premium"
 BTN_STATS = "📊 Statistika"
 BTN_BROADCAST = "📢 Reklama yuborish"
-BTN_AD = "📣 Kirish reklamasi"
 BTN_ORDER = "🎬 Kino buyurtma berish"
 BTN_ALL_MOVIES = "📂 Barcha kinolar"
 # =====================================
@@ -145,7 +131,6 @@ class DeleteSeason(StatesGroup):
 
 class GrantPremium(StatesGroup):
     waiting_user_id = State()
-    waiting_tier = State()
     waiting_days = State()
 
 
@@ -159,7 +144,6 @@ class CheckPremium(StatesGroup):
 
 class ToggleContent(StatesGroup):
     waiting_code = State()
-    waiting_level = State()
 
 
 class AnnouncePromo(StatesGroup):
@@ -168,14 +152,6 @@ class AnnouncePromo(StatesGroup):
 
 class Broadcast(StatesGroup):
     waiting_content = State()
-
-
-class SetAd(StatesGroup):
-    waiting_url = State()
-
-
-class PayReceipt(StatesGroup):
-    waiting_photo = State()
 
 
 def is_admin(user_id: int) -> bool:
@@ -193,29 +169,13 @@ def fmt_time(ts: int) -> str:
     return datetime.fromtimestamp(ts, UZ_TZ).strftime("%d.%m.%Y %H:%M")
 
 
-def fmt_price(amount: int) -> str:
-    return f"{amount:,}".replace(",", " ") + " so'm"
-
-
-def tier_label(tier: int) -> str:
-    t = PREMIUM_TIERS[tier]
-    return f"{t['emoji']} {t['name']}"
-
-
-def can_access(user_id: int, level: int) -> bool:
-    """Oddiy (0) kontent hamma uchun; admin hammasini ko'radi;
-    qolganlari uchun foydalanuvchi tarifi kontent darajasidan past bo'lmasligi kerak."""
-    if level <= 0 or is_admin(user_id):
-        return True
-    return get_premium_tier(user_id) >= level
+def has_premium_access(user_id: int) -> bool:
+    """Admin va faol premium foydalanuvchilar premium-kontentni ko'ra oladi"""
+    return is_admin(user_id) or is_premium_active(user_id)
 
 
 def premium_label(item: dict) -> str:
-    level = item.get("premium_level", 0)
-    if level <= 0:
-        return ""
-    t = PREMIUM_TIERS[level]
-    return f"{t['emoji']} <b>{t['name'].upper()}</b>\n\n"
+    return "💎 <b>PREMIUM</b>\n\n" if item.get("is_premium") else ""
 
 
 def days_from_payload(payload: str) -> int:
@@ -227,77 +187,56 @@ def days_from_payload(payload: str) -> int:
 
 
 PREMIUM_BENEFITS = (
-    "• Majburiy obuna va majburiy reklamasiz foydalanish\n"
+    "• Majburiy obunasiz foydalanish\n"
+    "• Premium kino va seriallarni ko'rish\n"
     "• Reklama xabarlarisiz"
 )
-
-
-def tiers_text() -> str:
-    return "\n".join(
-        f"{t['emoji']} <b>{t['name']}</b> — {fmt_price(t['price'])}\n   {t['desc']}"
-        for t in PREMIUM_TIERS.values()
-    )
 
 
 def terms_text() -> str:
     return (
         "📄 <b>Premium shartlari</b>\n\n"
-        f"• Har bir tarif {PREMIUM_DAYS} kun amal qiladi. To'lov karta orqali o'tkazma bilan amalga oshiriladi.\n\n"
-        f"• Tariflar:\n{tiers_text()}\n\n"
-        f"• Barcha tariflarda:\n{PREMIUM_BENEFITS}\n\n"
-        "• To'lov chekini botga yuborasiz, admin tekshirib tasdiqlagach premium yoqiladi.\n"
-        "• Shu tarifni qayta to'lasangiz, muddat qo'shiladi. Yuqoriroq tarifga o'tsangiz, "
-        "yangi muddat bugundan boshlanadi.\n"
+        f"• Premium {PREMIUM_DAYS} kun amal qiladi. To'lov Telegram Stars orqali amalga oshiriladi "
+        f"(narxi: ⭐ {PREMIUM_PRICE_STARS}).\n"
+        "• To'lov muvaffaqiyatli o'tgach premium avtomatik yoqiladi. Faol premium ustiga yana to'lansa, "
+        "yangi muddat amaldagisiga qo'shiladi.\n"
+        f"• Premium imkoniyatlari:\n{PREMIUM_BENEFITS}\n"
         "• Muddat tugagach premium avtomatik o'chadi.\n"
         "• To'lov bilan bog'liq muammo bo'lsa, /paysupport orqali murojaat qiling."
     )
 
 
-def tiers_keyboard(current_tier: int = 0, min_tier: int = 1) -> InlineKeyboardMarkup:
-    """Sotib olish tugmalari. Foydalanuvchining joriy tarifidan past tariflar ko'rsatilmaydi."""
-    rows = []
-    for tier, t in PREMIUM_TIERS.items():
-        if tier < min_tier or tier < current_tier:
-            continue
-        prefix = "🔄 " if tier == current_tier else ""
-        rows.append([InlineKeyboardButton(
-            text=f"{prefix}{t['emoji']} {t['name']} — {fmt_price(t['price'])}",
-            callback_data=f"buy_premium:{tier}"
-        )])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def content_level_keyboard(prefix: str) -> InlineKeyboardMarkup:
+def buy_premium_keyboard(text: str = None) -> InlineKeyboardMarkup:
+    label = text or f"⭐ {PREMIUM_PRICE_STARS} Stars — {PREMIUM_DAYS} kun"
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=name, callback_data=f"{prefix}:{level}")]
-        for level, name in CONTENT_LEVEL_NAMES.items()
+        [InlineKeyboardButton(text=label, callback_data="buy_premium")]
     ])
 
 
-async def send_premium_offer(chat_id: int, user_id: int, locked: bool = False, need_level: int = 0):
-    info = get_premium_info(user_id)
-    current = info[1] if info and info[0] > int(time.time()) else 0
-    head = ""
-    if locked and need_level:
-        name = PREMIUM_TIERS[need_level]["name"]
-        head = f"🔒 <b>Bu {name} kontent.</b> Ko'rish uchun {name} yoki undan yuqori tarif kerak.\n\n"
-    if current:
+def content_type_keyboard(free_cb: str, premium_cb: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🆓 Oddiy", callback_data=free_cb)],
+        [InlineKeyboardButton(text="💎 Premium", callback_data=premium_cb)],
+    ])
+
+
+async def send_premium_offer(chat_id: int, user_id: int, locked: bool = False):
+    expiry = get_premium_expiry(user_id)
+    if is_premium_active(user_id):
         text = (
-            head +
-            f"💎 <b>Premium faol: {tier_label(current)}</b>\n\nTugash vaqti: <b>{fmt_time(info[0])}</b>\n\n"
-            f"{tiers_text()}\n\n"
-            "Muddatni uzaytirishingiz yoki yuqoriroq tarifga o'tishingiz mumkin "
-            "(yuqoriroq tarifning muddati bugundan boshlanadi)."
+            f"💎 <b>Premium faol</b>\n\nTugash vaqti: <b>{fmt_time(expiry)}</b>\n\n"
+            f"Muddatni uzaytirish uchun yana to'lashingiz mumkin: yangi {PREMIUM_DAYS} kun "
+            "amaldagi muddatga qo'shiladi."
         )
+        kb = buy_premium_keyboard(f"⭐ {PREMIUM_PRICE_STARS} Stars — +{PREMIUM_DAYS} kun")
     else:
-        if not head:
-            head = "💎 <b>PREMIUM</b>\n\n"
+        head = "🔒 <b>Bu premium kontent.</b>\n\n" if locked else "💎 <b>PREMIUM</b>\n\n"
         text = (
-            head + f"Tariflar ({PREMIUM_DAYS} kun):\n\n{tiers_text()}\n\n"
-            f"Barcha tariflarda:\n{PREMIUM_BENEFITS}\n\nShartlar: /terms"
+            head + f"Premium ({PREMIUM_DAYS} kun) bilan:\n{PREMIUM_BENEFITS}\n\n"
+            f"Narxi: ⭐ <b>{PREMIUM_PRICE_STARS} Stars</b>\n\nShartlar: /terms"
         )
-    await bot.send_message(chat_id, text, parse_mode="HTML",
-                           reply_markup=tiers_keyboard(current, need_level or 1))
+        kb = buy_premium_keyboard()
+    await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
 
 
 async def check_subscription(user_id: int) -> bool:
@@ -311,6 +250,7 @@ async def check_subscription(user_id: int) -> bool:
     except Exception as e:
         print(f"Obunani tekshirishda xato: {e}")
         return False
+
     # 3-kanal. Bot u yerda admin bo'lmasa a'zolikni tekshirib bo'lmaydi;
     # shunda hech kimni to'smaymiz (aks holda barcha foydalanuvchilar bloklanib qolardi).
     try:
@@ -319,23 +259,16 @@ async def check_subscription(user_id: int) -> bool:
             return False
     except Exception as e:
         print(f"3-kanalni tekshirib bo'lmadi (bot u yerda admin emasmi?): {e}")
-    # Kirish reklamasi
-    ad = get_ad()
-    if ad and not has_passed_ad(user_id, ad["version"]):
-        return False
     return True
 
 
 def subscription_keyboard() -> InlineKeyboardMarkup:
-    rows = [
+    return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📢 1-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_1.lstrip('@')}")],
         [InlineKeyboardButton(text="📢 2-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_2.lstrip('@')}")],
         [InlineKeyboardButton(text="📢 3-kanalga obuna bo'lish", url=CHANNEL_3_URL)],
-    ]
-    if get_ad():
-        rows.append([InlineKeyboardButton(text="🎁 Reklama (majburiy)", callback_data="ad_open")])
-    rows.append([InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+        [InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")]
+    ])
 
 
 def admin_reply_panel() -> ReplyKeyboardMarkup:
@@ -344,7 +277,6 @@ def admin_reply_panel() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_ADD_MOVIE), KeyboardButton(text=BTN_DEL_MOVIE)],
             [KeyboardButton(text=BTN_SERIES_MENU), KeyboardButton(text=BTN_PREMIUM_MENU)],
             [KeyboardButton(text=BTN_STATS), KeyboardButton(text=BTN_BROADCAST)],
-            [KeyboardButton(text=BTN_AD)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Admin panel"
@@ -415,8 +347,7 @@ async def send_series_card(chat_id: int, code: str):
         return
     kb = seasons_keyboard(code, series["seasons_count"])
     if series["poster_file_id"]:
-        await bot.send_photo(chat_id, series["poster_file_id"], caption=series["info"],
-                             parse_mode="HTML", reply_markup=kb)
+        await bot.send_photo(chat_id, series["poster_file_id"], caption=series["info"], parse_mode="HTML", reply_markup=kb)
     else:
         await bot.send_message(chat_id, series["info"], parse_mode="HTML", reply_markup=kb)
 
@@ -424,8 +355,8 @@ async def send_series_card(chat_id: int, code: str):
 async def deliver_content_private(chat_id: int, code: str, user_id: int):
     movie = get_movie(code)
     if movie:
-        if not can_access(user_id, movie["premium_level"]):
-            await send_premium_offer(chat_id, user_id, locked=True, need_level=movie["premium_level"])
+        if movie["is_premium"] and not has_premium_access(user_id):
+            await send_premium_offer(chat_id, user_id, locked=True)
             return
         await bot.send_video(
             chat_id=chat_id,
@@ -435,21 +366,16 @@ async def deliver_content_private(chat_id: int, code: str, user_id: int):
             protect_content=False
         )
         return
+
     series = get_series(code)
     if series:
-        if not can_access(user_id, series["premium_level"]):
-            await send_premium_offer(chat_id, user_id, locked=True, need_level=series["premium_level"])
+        if series["is_premium"] and not has_premium_access(user_id):
+            await send_premium_offer(chat_id, user_id, locked=True)
             return
         await send_series_card(chat_id, code)
         return
+
     await bot.send_message(chat_id, "❌ Bunday kodli kino yoki serial topilmadi.")
-
-
-SUB_REQUIRED_TEXT = (
-    "🔔 <b>Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling "
-    "va reklamani ko'rib chiqing:</b>\n\n"
-    "Tayyor bo'lgach, pastdagi ✅ tugmasini bosing."
-)
 
 
 # ============ /start ============
@@ -458,9 +384,9 @@ async def start_deep_link(message: Message, command: CommandObject):
     add_user(message.from_user.id)
     if not await check_subscription(message.from_user.id):
         await message.answer(
-            SUB_REQUIRED_TEXT,
-            reply_markup=subscription_keyboard(),
-            parse_mode="HTML"
+            "🔔 <b>Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling:</b>\n\n"
+            "Obuna bo'lgach, pastdagi ✅ tugmasini bosing.",
+            reply_markup=subscription_keyboard(), parse_mode="HTML"
         )
         return
     await deliver_content_private(message.chat.id, command.args, message.from_user.id)
@@ -471,11 +397,12 @@ async def start_handler(message: Message):
     add_user(message.from_user.id)
     if not await check_subscription(message.from_user.id):
         await message.answer(
-            SUB_REQUIRED_TEXT,
-            reply_markup=subscription_keyboard(),
-            parse_mode="HTML"
+            "🔔 <b>Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling:</b>\n\n"
+            "Obuna bo'lgach, pastdagi ✅ tugmasini bosing.",
+            reply_markup=subscription_keyboard(), parse_mode="HTML"
         )
         return
+
     await message.answer(
         "🎬✨ <b>UZFILM BOT</b> ✨📺\n\n"
         "Assalomu alaykum! 👋\n\n"
@@ -483,6 +410,7 @@ async def start_handler(message: Message):
         "🔢 Kino yoki serial kodini yuboring (masalan: <code>1001</code>) va tomosha qilishni boshlang!",
         parse_mode="HTML"
     )
+
     if is_admin(message.from_user.id):
         await message.answer("👑 Admin panel pastda doim ochiq turadi.", reply_markup=admin_reply_panel())
     else:
@@ -492,100 +420,9 @@ async def start_handler(message: Message):
 @dp.callback_query(F.data == "check_sub")
 async def check_sub_callback(callback: CallbackQuery):
     if await check_subscription(callback.from_user.id):
-        await callback.message.edit_text(
-            "✅ Rahmat! Endi botdan to'liq foydalanishingiz mumkin.\n\n🔢 Kod yuboring (masalan: 1001)."
-        )
+        await callback.message.edit_text("✅ Rahmat! Endi botdan to'liq foydalanishingiz mumkin.\n\n🔢 Kod yuboring (masalan: 1001).")
     else:
-        await callback.answer(
-            "❌ Barcha kanallarga obuna bo'lmagansiz yoki reklamani ochmagansiz!",
-            show_alert=True
-        )
-
-
-# ============ KIRISH REKLAMASI (foydalanuvchi tomoni) ============
-@dp.callback_query(F.data == "ad_open")
-async def ad_open(callback: CallbackQuery):
-    ad = get_ad()
-    if not ad:
-        await callback.answer("Reklama hozir yo'q. «Obunani tekshirish»ni bosing.", show_alert=True)
-        return
-    AD_OPENED[callback.from_user.id] = time.time()
-    await callback.answer()
-    await callback.message.answer(
-        "🎁 <b>Botdan to'liq foydalanish uchun:</b>\n\n"
-        "1️⃣ «🔗 Reklama postiga o'tish» tugmasini bosing.\n"
-        "2️⃣ Postdagi <b>«Batafsil»</b> tugmasini bosing.\n"
-        f"3️⃣ Sahifada <b>{AD_MIN_SECONDS} soniya</b> kutib turing.\n"
-        "4️⃣ Botga qaytib, «✅ Tasdiqlash» tugmasini bosing.",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔗 Reklama postiga o'tish", url=ad["url"])],
-            [InlineKeyboardButton(text="✅ Tasdiqlash", callback_data="ad_confirm")],
-        ])
-    )
-
-
-@dp.callback_query(F.data == "ad_confirm")
-async def ad_confirm(callback: CallbackQuery):
-    ad = get_ad()
-    if not ad:
-        await callback.answer("✅ Reklama talab qilinmaydi.", show_alert=True)
-        return
-    opened = AD_OPENED.get(callback.from_user.id)
-    if opened is None:
-        await callback.answer("⚠️ Avval reklama postiga o'ting.", show_alert=True)
-        return
-    left = int(AD_MIN_SECONDS - (time.time() - opened)) + 1
-    if left > 0 and time.time() - opened < AD_MIN_SECONDS:
-        await callback.answer(
-            f"⏳ «Batafsil»ni bosib, yana ~{left} soniya kuting va qayta bosing.",
-            show_alert=True
-        )
-        return
-    mark_ad_passed(callback.from_user.id, ad["version"])
-    AD_OPENED.pop(callback.from_user.id, None)
-    await callback.message.edit_text(
-        "✅ Rahmat! Endi «✅ Obunani tekshirish»ni bosing yoki /start yuboring."
-    )
-    await callback.answer()
-
-
-# ============ KIRISH REKLAMASI (admin tomoni) ============
-@dp.message(F.text == BTN_AD, default_state)
-async def ad_admin_start(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
-    ad = get_ad()
-    if ad:
-        info = (f"Joriy reklama: {ad['url']}\n"
-                f"O'rnatilgan: {fmt_time(ad['updated_at'])}\n"
-                f"O'tganlar: {count_ad_passed(ad['version'])}\n\n")
-    else:
-        info = "Hozir reklama o'chiq.\n\n"
-    await message.answer(
-        "📣 " + info + "Kanaldagi reklama postining havolasini yuboring "
-        "(masalan: https://t.me/kanal/123).\n"
-        "Reklamani o'chirish uchun 0 yuboring."
-    )
-    await state.set_state(SetAd.waiting_url)
-
-
-@dp.message(SetAd.waiting_url)
-async def ad_admin_save(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
-    text = (message.text or "").strip()
-    if text == "0":
-        set_ad("")
-        await state.clear()
-        await message.answer("🚫 Kirish reklamasi o'chirildi.")
-        return
-    if not text.startswith(("http://", "https://")):
-        await message.answer("⚠️ Havola http:// yoki https:// bilan boshlanishi kerak.")
-        return
-    version = set_ad(text)
-    await state.clear()
-    await message.answer(f"✅ Yangi reklama o'rnatildi (№{version}). Endi hamma uni qaytadan ochishi kerak.")
+        await callback.answer("❌ Siz hali barcha kanallarga obuna bo'lmagansiz!", show_alert=True)
 
 
 # ============ PREMIUM (foydalanuvchi tomoni) ============
@@ -599,159 +436,63 @@ async def premium_button(message: Message):
     await send_premium_offer(message.chat.id, message.from_user.id)
 
 
-# ============ KARTA ORQALI TO'LOV ============
 @dp.callback_query(F.data == "buy_premium")
-async def buy_premium_menu(callback: CallbackQuery):
+async def buy_premium(callback: CallbackQuery):
     await callback.answer()
-    await send_premium_offer(callback.message.chat.id, callback.from_user.id)
-
-
-@dp.callback_query(F.data.startswith("buy_premium:"))
-async def buy_premium(callback: CallbackQuery, state: FSMContext):
-    await callback.answer()
-    user_id = callback.from_user.id
     try:
-        tier = int(callback.data.split(":")[1])
-    except (IndexError, ValueError):
-        return
-    if tier not in PREMIUM_TIERS:
-        return
-    current = get_premium_tier(user_id)
-    if tier < current:
-        await callback.message.answer(
-            f"ℹ️ Sizda {tier_label(current)} faol. Pastroq tarifni olish shart emas."
-        )
-        return
-    if count_pending_requests(user_id) > 0:
-        await callback.message.answer(
-            "⏳ Oldingi chekingiz hali tekshirilmoqda. Iltimos, admin javobini kuting."
-        )
-        return
-    t = PREMIUM_TIERS[tier]
-    owner = f"👤 Karta egasi: <b>{CARD_OWNER}</b>\n" if CARD_OWNER else ""
-    await callback.message.answer(
-        "💳 <b>Karta orqali to'lov</b>\n\n"
-        f"💎 Tarif: <b>{tier_label(tier)}</b> ({PREMIUM_DAYS} kun)\n"
-        f"💰 Summa: <b>{fmt_price(t['price'])}</b>\n"
-        f"🔢 Karta raqami: <code>{CARD_NUMBER}</code>\n"
-        f"{owner}\n"
-        "1️⃣ Yuqoridagi kartaga aynan shu summani o'tkazing.\n"
-        "2️⃣ To'lov <b>chekining rasmini (skrinshot)</b> shu yerga yuboring.\n"
-        "3️⃣ Admin tekshirib, premiumni yoqadi.\n\n"
-        "Bekor qilish: /cancel",
-        parse_mode="HTML"
-    )
-    await state.update_data(tier=tier)
-    await state.set_state(PayReceipt.waiting_photo)
-
-
-@dp.message(Command("cancel"), PayReceipt.waiting_photo)
-async def pay_cancel(message: Message, state: FSMContext):
-    await state.clear()
-    await message.answer("❌ To'lov bekor qilindi.")
-
-
-@dp.message(PayReceipt.waiting_photo, F.photo)
-async def pay_receipt(message: Message, state: FSMContext):
-    user = message.from_user
-    data = await state.get_data()
-    tier = data.get("tier", 1)
-    if tier not in PREMIUM_TIERS:
-        tier = 1
-    if count_pending_requests(user.id) > 0:
-        await state.clear()
-        await message.answer("⏳ Oldingi chekingiz hali tekshirilmoqda. Iltimos, admin javobini kuting.")
-        return
-    file_id = message.photo[-1].file_id
-    req_id = create_payment_request(user.id, file_id, tier)
-    await state.clear()
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Premium berish", callback_data=f"pay_ok:{req_id}"),
-        InlineKeyboardButton(text="❌ Bermaslik", callback_data=f"pay_no:{req_id}"),
-    ]])
-    caption = (
-        "💳 Yangi to'lov cheki\n\n"
-        f"👤 {user.full_name} (@{user.username or '—'})\n🆔 {user.id}\n"
-        f"💎 Tarif: {tier_label(tier)} — {fmt_price(PREMIUM_TIERS[tier]['price'])} / {PREMIUM_DAYS} kun\n"
-        f"🕒 {fmt_time(int(time.time()))}\n"
-        f"№{req_id}"
-    )
-    delivered = 0
-    for admin_id in ADMIN_IDS:
-        try:
-            await bot.send_photo(admin_id, file_id, caption=caption, reply_markup=kb)
-            delivered += 1
-        except Exception as e:
-            print(f"Chekni adminga yuborib bo'lmadi ({admin_id}): {e}")
-    if delivered:
-        await message.answer("✅ Chekingiz adminga yuborildi. Tasdiqlangach sizga xabar keladi.")
-    else:
-        reject_payment_request(req_id, "failed")
-        await message.answer("⚠️ Hozir adminga yetkazib bo'lmadi. Keyinroq qayta urinib ko'ring.")
-
-
-@dp.message(PayReceipt.waiting_photo)
-async def pay_receipt_wrong(message: Message):
-    await message.answer("⚠️ Iltimos, to'lov chekining rasmini yuboring (yoki /cancel).")
-
-
-async def mark_request_message(callback: CallbackQuery, extra: str):
-    try:
-        await callback.message.edit_caption(
-            caption=(callback.message.caption or "") + extra, reply_markup=None
+        await bot.send_invoice(
+            chat_id=callback.from_user.id,
+            title=f"💎 Premium — {PREMIUM_DAYS} kun",
+            description=(
+                f"{PREMIUM_DAYS} kun davomida: majburiy obunasiz foydalanish, "
+                "premium kino va seriallar, reklama xabarlarisiz."
+            ),
+            payload=f"premium_{PREMIUM_DAYS}",
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label=f"Premium ({PREMIUM_DAYS} kun)", amount=PREMIUM_PRICE_STARS)],
         )
     except Exception as e:
-        print(f"Chek xabarini yangilab bo'lmadi: {e}")
-
-
-@dp.callback_query(F.data.startswith("pay_ok:"))
-async def pay_approve(callback: CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("⛔ Ruxsat yo'q.", show_alert=True)
-        return
-    req_id = int(callback.data.split(":")[1])
-    result = approve_payment_request(req_id, PREMIUM_DAYS)
-    if result is None:
-        await callback.answer("ℹ️ Bu chek allaqachon ko'rib chiqilgan.", show_alert=True)
-        await mark_request_message(callback, "\n\n(allaqachon ko'rib chiqilgan)")
-        return
-    label = tier_label(result["tier"])
-    note = ""
-    try:
-        await bot.send_message(
-            result["user_id"],
-            "✅ To'lovingiz tasdiqlandi!\n\n"
-            f"💎 {label} faol: <b>{fmt_time(result['expires_at'])}</b> gacha.",
-            parse_mode="HTML"
+        print(f"Hisob-faktura yuborishda xato: {e}")
+        await callback.message.answer(
+            "⚠️ To'lov oynasini ochib bo'lmadi. Keyinroq qayta urinib ko'ring yoki /paysupport orqali yozing."
         )
-    except Exception:
-        note = " (foydalanuvchiga xabar yuborib bo'lmadi)"
-    await mark_request_message(
-        callback, f"\n\n✅ BERILDI ({label}) — {fmt_time(result['expires_at'])} gacha{note}"
+
+
+@dp.pre_checkout_query()
+async def pre_checkout(query: PreCheckoutQuery):
+    if query.currency != "XTR" or not query.invoice_payload.startswith("premium_"):
+        await query.answer(ok=False, error_message="To'lov ma'lumotlari noto'g'ri. Qaytadan urinib ko'ring.")
+        return
+    await query.answer(ok=True)
+
+
+@dp.message(F.successful_payment)
+async def successful_payment(message: Message):
+    payment = message.successful_payment
+    user = message.from_user
+    days = days_from_payload(payment.invoice_payload)
+    new_expiry = process_premium_payment(
+        user.id, payment.telegram_payment_charge_id, payment.total_amount, days
     )
-    await callback.answer("✅ Premium berildi")
+    if new_expiry is None:
+        return  # bu to'lov allaqachon hisobga olingan, ikkinchi marta berilmaydi
 
-
-@dp.callback_query(F.data.startswith("pay_no:"))
-async def pay_reject(callback: CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("⛔ Ruxsat yo'q.", show_alert=True)
-        return
-    req_id = int(callback.data.split(":")[1])
-    user_id = reject_payment_request(req_id)
-    if user_id is None:
-        await callback.answer("ℹ️ Bu chek allaqachon ko'rib chiqilgan.", show_alert=True)
-        await mark_request_message(callback, "\n\n(allaqachon ko'rib chiqilgan)")
-        return
-    try:
-        await bot.send_message(
-            user_id,
-            "❌ To'lovingiz tasdiqlanmadi.\n\nXato bo'lgan deb o'ylasangiz, /paysupport orqali yozing."
-        )
-    except Exception:
-        pass
-    await mark_request_message(callback, "\n\n❌ BERILMADI")
-    await callback.answer("❌ Rad etildi")
+    await message.answer(
+        "✅ To'lov qabul qilindi!\n\n"
+        f"💎 Premium faol: <b>{fmt_time(new_expiry)}</b> gacha.",
+        parse_mode="HTML"
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                admin_id,
+                "💎 Yangi premium sotildi\n\n"
+                f"👤 {user.full_name} (@{user.username or '—'})\n🆔 {user.id}\n"
+                f"⭐ {payment.total_amount} Stars\n📅 Tugaydi: {fmt_time(new_expiry)}"
+            )
+        except Exception:
+            pass
 
 
 @dp.message(Command("terms"), F.chat.type == "private")
@@ -836,17 +577,21 @@ async def get_content_by_code_group(message: Message):
     code = message.text.strip()
     movie = get_movie(code)
     series = get_series(code)
+
     if not movie and not series:
         return
+
     item = movie or series
     poster = item["poster_file_id"]
     info = premium_label(item) + item["info"]
+
     deep_link = f"https://t.me/{BOT_USERNAME}?start={code}"
     share_url = f"https://t.me/share/url?url={deep_link}&text=🎬 {code}-kodli kontentni ko'ring!"
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🎬 Botda tomosha qilish", url=deep_link)],
         [InlineKeyboardButton(text="📤 Ulashish", url=share_url)]
     ])
+
     if poster:
         await message.answer_photo(photo=poster, caption=info, parse_mode="HTML", reply_markup=kb)
     else:
@@ -858,7 +603,7 @@ async def send_season_episodes(callback: CallbackQuery):
     _, code, season = callback.data.split(":")
     season = int(season)
     series = get_series(code)
-    if series and not can_access(callback.from_user.id, series["premium_level"]):
+    if series and series["is_premium"] and not has_premium_access(callback.from_user.id):
         await callback.answer("🔒 Bu premium kontent. Premium olish: /premium", show_alert=True)
         return
     episodes = get_episodes(code, season)
@@ -955,27 +700,24 @@ async def add_movie_info(message: Message, state: FSMContext):
     await state.update_data(info=message.text)
     await message.answer(
         "💎 Bu kino qaysi turda bo'lsin?",
-        reply_markup=content_level_keyboard("movie_lvl")
+        reply_markup=content_type_keyboard("movie_free", "movie_premium")
     )
     await state.set_state(AddMovie.waiting_premium)
 
 
-@dp.callback_query(F.data.startswith("movie_lvl:"), AddMovie.waiting_premium)
+@dp.callback_query(F.data.in_({"movie_free", "movie_premium"}), AddMovie.waiting_premium)
 async def add_movie_save(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         return
-    level = int(callback.data.split(":")[1])
-    if level not in CONTENT_LEVEL_NAMES:
-        return
     data = await state.get_data()
-    add_movie(data["code"], data["poster_file_id"], data["video_file_id"], data["info"], level)
+    is_prem = callback.data == "movie_premium"
+    add_movie(data["code"], data["poster_file_id"], data["video_file_id"], data["info"], is_prem)
     await state.clear()
+    kind = "💎 Premium" if is_prem else "🆓 Oddiy"
     await callback.message.edit_text(
-        f"✅ Kino muvaffaqiyatli saqlandi! ({CONTENT_LEVEL_NAMES[level]})\n\n🔢 Kod: <b>{data['code']}</b>",
-        parse_mode="HTML"
+        f"✅ Kino muvaffaqiyatli saqlandi! ({kind})\n\n🔢 Kod: <b>{data['code']}</b>", parse_mode="HTML"
     )
-    await callback.message.answer("📢 Kanalga qanday e'lon qilaylik?",
-                                  reply_markup=announce_choice_keyboard("movie", data["code"]))
+    await callback.message.answer("📢 Kanalga qanday e'lon qilaylik?", reply_markup=announce_choice_keyboard("movie", data["code"]))
     await callback.answer()
 
 
@@ -1124,9 +866,11 @@ async def finish_season(callback: CallbackQuery, state: FSMContext):
     if not PENDING_EPISODES.get(user_id):
         await callback.answer("❌ Hali video yuborilmadi.", show_alert=True)
         return
+
     data = await state.get_data()
     code, season, seasons_total = data["code"], data["current_season"], data["seasons_count"]
     total = len(PENDING_EPISODES[user_id])
+
     await callback.answer()
     SAVING_USERS.add(user_id)
     try:
@@ -1134,6 +878,7 @@ async def finish_season(callback: CallbackQuery, state: FSMContext):
         saved, error = await save_pending_episodes(user_id, code, season, callback.message)
     finally:
         SAVING_USERS.discard(user_id)
+
     if error:
         await callback.message.edit_text(
             f"⚠️ {saved} ta qism saqlandi, lekin xato yuz berdi:\n{error}\n\n"
@@ -1141,12 +886,15 @@ async def finish_season(callback: CallbackQuery, state: FSMContext):
             reply_markup=finish_keyboard("finish_season", "🔁 Qayta urinish")
         )
         return
+
     await callback.message.edit_text(f"✅ {season}-mavsum saqlandi ({saved} ta qism).")
+
     if season < seasons_total:
         next_season = season + 1
         await state.update_data(current_season=next_season)
         await callback.message.answer(season_upload_prompt(next_season), parse_mode="HTML")
         return
+
     await callback.message.answer(
         "✅ Barcha mavsumlar yuklandi!\n\n🖼 Endi serial posterini (fon rasmini) yuboring:"
     )
@@ -1173,27 +921,24 @@ async def add_series_info(message: Message, state: FSMContext):
     await state.update_data(info=message.text)
     await message.answer(
         "💎 Bu serial qaysi turda bo'lsin?",
-        reply_markup=content_level_keyboard("series_lvl")
+        reply_markup=content_type_keyboard("series_free", "series_premium")
     )
     await state.set_state(AddSeries.waiting_premium)
 
 
-@dp.callback_query(F.data.startswith("series_lvl:"), AddSeries.waiting_premium)
+@dp.callback_query(F.data.in_({"series_free", "series_premium"}), AddSeries.waiting_premium)
 async def add_series_save(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         return
-    level = int(callback.data.split(":")[1])
-    if level not in CONTENT_LEVEL_NAMES:
-        return
     data = await state.get_data()
-    add_series(data["code"], data["poster_file_id"], data["info"], data["seasons_count"], level)
+    is_prem = callback.data == "series_premium"
+    add_series(data["code"], data["poster_file_id"], data["info"], data["seasons_count"], is_prem)
     await state.clear()
+    kind = "💎 Premium" if is_prem else "🆓 Oddiy"
     await callback.message.edit_text(
-        f"✅ Serial muvaffaqiyatli saqlandi! ({CONTENT_LEVEL_NAMES[level]})\n\n🔢 Kod: <b>{data['code']}</b>",
-        parse_mode="HTML"
+        f"✅ Serial muvaffaqiyatli saqlandi! ({kind})\n\n🔢 Kod: <b>{data['code']}</b>", parse_mode="HTML"
     )
-    await callback.message.answer("📢 Kanalga qanday e'lon qilaylik?",
-                                  reply_markup=announce_choice_keyboard("series", data["code"]))
+    await callback.message.answer("📢 Kanalga qanday e'lon qilaylik?", reply_markup=announce_choice_keyboard("series", data["code"]))
     await callback.answer()
 
 
@@ -1292,10 +1037,12 @@ async def finish_add_episodes(callback: CallbackQuery, state: FSMContext):
     if not PENDING_EPISODES.get(user_id):
         await callback.answer("❌ Hali video yuborilmadi.", show_alert=True)
         return
+
     data = await state.get_data()
     code, season = data["code"], data["season"]
     total = len(PENDING_EPISODES[user_id])
     first_number = get_next_episode_number(code, season)
+
     await callback.answer()
     SAVING_USERS.add(user_id)
     try:
@@ -1303,6 +1050,7 @@ async def finish_add_episodes(callback: CallbackQuery, state: FSMContext):
         saved, error = await save_pending_episodes(user_id, code, season, callback.message)
     finally:
         SAVING_USERS.discard(user_id)
+
     if error:
         await callback.message.edit_text(
             f"⚠️ {saved} ta qism saqlandi, lekin xato yuz berdi:\n{error}\n\n"
@@ -1310,6 +1058,7 @@ async def finish_add_episodes(callback: CallbackQuery, state: FSMContext):
             reply_markup=finish_keyboard("finish_add_episodes", "🔁 Qayta urinish")
         )
         return
+
     await state.clear()
     last_number = first_number + saved - 1
     await callback.message.edit_text(
@@ -1447,9 +1196,11 @@ async def finish_add_season(callback: CallbackQuery, state: FSMContext):
     if not PENDING_EPISODES.get(user_id):
         await callback.answer("❌ Hali video yuborilmadi.", show_alert=True)
         return
+
     data = await state.get_data()
     code, new_season = data["code"], data["new_season"]
     total = len(PENDING_EPISODES[user_id])
+
     await callback.answer()
     SAVING_USERS.add(user_id)
     try:
@@ -1457,6 +1208,7 @@ async def finish_add_season(callback: CallbackQuery, state: FSMContext):
         saved, error = await save_pending_episodes(user_id, code, new_season, callback.message)
     finally:
         SAVING_USERS.discard(user_id)
+
     if error:
         await callback.message.edit_text(
             f"⚠️ {saved} ta qism saqlandi, lekin xato yuz berdi:\n{error}\n\n"
@@ -1464,6 +1216,7 @@ async def finish_add_season(callback: CallbackQuery, state: FSMContext):
             reply_markup=finish_keyboard("finish_add_season", "🔁 Qayta urinish")
         )
         return
+
     # Qismlar to'liq saqlangandan keyingina mavsumlar sonini oshiramiz
     set_seasons_count(code, new_season)
     await state.clear()
@@ -1516,6 +1269,7 @@ async def delete_season_number(message: Message, state: FSMContext):
     if season < 1 or season > seasons_count:
         await message.answer(f"⚠️ Mavsum 1 dan {seasons_count} gacha bo'lishi kerak. Qayta kiriting:")
         return
+
     episodes_count = get_episodes_count(code, season)
     shift_note = ""
     if season < seasons_count:
@@ -1590,31 +1344,8 @@ async def grant_premium_user(message: Message, state: FSMContext):
         await message.answer("⚠️ Iltimos, faqat raqamdan iborat ID kiriting.")
         return
     await state.update_data(target_id=int(message.text.strip()))
-    await message.answer(
-        "💎 Qaysi tarif berilsin?",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=tier_label(t), callback_data=f"gp_tier:{t}")] for t in PREMIUM_TIERS
-        ])
-    )
-    await state.set_state(GrantPremium.waiting_tier)
-
-
-@dp.callback_query(F.data.startswith("gp_tier:"), GrantPremium.waiting_tier)
-async def grant_premium_tier(callback: CallbackQuery, state: FSMContext):
-    if not is_admin(callback.from_user.id):
-        return
-    tier = int(callback.data.split(":")[1])
-    if tier not in PREMIUM_TIERS:
-        return
-    await state.update_data(tier=tier)
-    await callback.message.edit_text(f"{tier_label(tier)} tanlandi.\n\n📅 Necha kunga? (masalan: 30)")
+    await message.answer("📅 Necha kunga? (masalan: 30)")
     await state.set_state(GrantPremium.waiting_days)
-    await callback.answer()
-
-
-@dp.message(GrantPremium.waiting_tier)
-async def grant_premium_tier_wrong(message: Message):
-    await message.answer("⚠️ Iltimos, yuqoridagi tugmalardan birini bosing (yoki /restart).")
 
 
 @dp.message(GrantPremium.waiting_days)
@@ -1625,20 +1356,20 @@ async def grant_premium_days(message: Message, state: FSMContext):
         return
     days = int(text)
     data = await state.get_data()
-    target_id, tier = data["target_id"], data["tier"]
-    new_expiry, new_tier = grant_premium(target_id, days, tier)
+    target_id = data["target_id"]
+    new_expiry = grant_premium(target_id, days)
     await state.clear()
-    label = tier_label(new_tier)
+
     note = ""
     try:
         await bot.send_message(
             target_id,
-            f"🎁 Sizga {days} kunlik 💎 Premium ({label}) berildi!\nTugash vaqti: {fmt_time(new_expiry)}"
+            f"🎁 Sizga {days} kunlik 💎 Premium berildi!\nTugash vaqti: {fmt_time(new_expiry)}"
         )
     except Exception:
         note = "\n\n(Foydalanuvchiga xabar yuborib bo'lmadi: u botni ishga tushirmagan yoki bloklagan.)"
     await message.answer(
-        f"✅ {target_id} ga {days} kunlik {label} berildi.\nTugaydi: {fmt_time(new_expiry)}{note}"
+        f"✅ {target_id} ga {days} kunlik premium berildi.\nTugaydi: {fmt_time(new_expiry)}{note}"
     )
 
 
@@ -1681,16 +1412,16 @@ async def check_premium_id(message: Message, state: FSMContext):
         return
     target_id = int(message.text.strip())
     await state.clear()
-    info = get_premium_info(target_id)
-    if info is None:
+    expiry = get_premium_expiry(target_id)
+    if expiry is None:
         await message.answer(f"ℹ️ {target_id} da premium bo'lmagan.")
-    elif info[0] > int(time.time()):
-        await message.answer(f"💎 {target_id}: {tier_label(info[1])} FAOL.\nTugaydi: {fmt_time(info[0])}")
+    elif is_premium_active(target_id):
+        await message.answer(f"💎 {target_id}: premium FAOL.\nTugaydi: {fmt_time(expiry)}")
     else:
-        await message.answer(f"⌛ {target_id}: {tier_label(info[1])} muddati tugagan ({fmt_time(info[0])}).")
+        await message.answer(f"⌛ {target_id}: premium muddati tugagan ({fmt_time(expiry)}).")
 
 
-# --- Kontent darajasini o'zgartirish (Oddiy / Standart / VIP / Ultra) ---
+# --- Kontent turini o'zgartirish (oddiy <-> premium) ---
 @dp.message(F.text == BTN_TOGGLE_CONTENT, default_state)
 async def toggle_content_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
@@ -1711,31 +1442,11 @@ async def toggle_content_code(message: Message, state: FSMContext):
     else:
         await message.answer(f"❌ Bu kodli ({code}) kino yoki serial topilmadi. Boshqa kod kiriting:")
         return
-    await state.update_data(kind=kind, code=code, label=label)
-    await message.answer(
-        f"{label} {code}: hozirgi tur — {CONTENT_LEVEL_NAMES[item['premium_level']]}\n\nYangi turni tanlang:",
-        reply_markup=content_level_keyboard("cl_set")
-    )
-    await state.set_state(ToggleContent.waiting_level)
-
-
-@dp.callback_query(F.data.startswith("cl_set:"), ToggleContent.waiting_level)
-async def toggle_content_level(callback: CallbackQuery, state: FSMContext):
-    if not is_admin(callback.from_user.id):
-        return
-    level = int(callback.data.split(":")[1])
-    if level not in CONTENT_LEVEL_NAMES:
-        return
-    data = await state.get_data()
-    set_content_level(data["kind"], data["code"], level)
+    new_flag = not item["is_premium"]
+    set_content_premium(kind, code, new_flag)
     await state.clear()
-    await callback.message.edit_text(f"✅ {data['label']} {data['code']} endi: {CONTENT_LEVEL_NAMES[level]}")
-    await callback.answer()
-
-
-@dp.message(ToggleContent.waiting_level)
-async def toggle_content_level_wrong(message: Message):
-    await message.answer("⚠️ Iltimos, yuqoridagi tugmalardan birini bosing (yoki /restart).")
+    now_type = "💎 Premium" if new_flag else "🆓 Oddiy"
+    await message.answer(f"✅ {label} {code} endi: {now_type}")
 
 
 # ============ REKLAMA (E'LON) TANLOVI ============
@@ -1755,10 +1466,12 @@ async def announce_video_receive(message: Message, state: FSMContext):
     data = await state.get_data()
     content_type, code = data["announce_type"], data["announce_code"]
     await state.clear()
+
     item = get_movie(code) if content_type == "movie" else get_series(code)
     if not item:
         await message.answer("❌ Topilmadi.")
         return
+
     deep_link = f"https://t.me/{BOT_USERNAME}?start={code}"
     label = "Filmni" if content_type == "movie" else "Serialni"
     text_word = "filmni" if content_type == "movie" else "serialni"
@@ -1767,6 +1480,7 @@ async def announce_video_receive(message: Message, state: FSMContext):
         [InlineKeyboardButton(text=f"🎬 {label} tomosha qilish", url=deep_link)],
         [InlineKeyboardButton(text="📤 Ulashish", url=share_url)]
     ])
+
     try:
         await bot.send_video(
             chat_id=ANNOUNCE_CHANNEL, video=message.video.file_id,
@@ -1791,6 +1505,7 @@ async def announce_photo(callback: CallbackQuery):
     if not item or not item.get("poster_file_id"):
         await callback.answer("❌ Poster topilmadi.", show_alert=True)
         return
+
     deep_link = f"https://t.me/{BOT_USERNAME}?start={code}"
     label = "Filmni" if content_type == "movie" else "Serialni"
     text_word = "filmni" if content_type == "movie" else "serialni"
@@ -1799,6 +1514,7 @@ async def announce_photo(callback: CallbackQuery):
         [InlineKeyboardButton(text=f"🎬 {label} tomosha qilish", url=deep_link)],
         [InlineKeyboardButton(text="📤 Ulashish", url=share_url)]
     ])
+
     try:
         await bot.send_photo(
             chat_id=ANNOUNCE_CHANNEL, photo=item["poster_file_id"],
@@ -1825,12 +1541,7 @@ async def panel_stats(message: Message):
         return
     movies_total, series_total, users_total = count_movies(), count_series(), count_users()
     premium_total = count_active_premium()
-    tier_counts = count_active_by_tier()
-    tier_line = " / ".join(f"{PREMIUM_TIERS[t]['name']} {tier_counts.get(t, 0)}" for t in PREMIUM_TIERS)
-    pay_count = count_approved_requests()
-    pending_count = count_pending_requests()
-    ad = get_ad()
-    ad_line = f"📣 Joriy reklamadan o'tganlar: <b>{count_ad_passed(ad['version'])}</b>\n" if ad else ""
+    pay_count, pay_stars = get_payments_summary()
     try:
         c1 = await bot.get_chat_member_count(CHANNEL_1)
     except Exception:
@@ -1844,10 +1555,8 @@ async def panel_stats(message: Message):
         f"🎬 Filmlar soni: <b>{movies_total}</b>\n"
         f"📺 Seriallar soni: <b>{series_total}</b>\n"
         f"👥 Bot foydalanuvchilari: <b>{users_total}</b>\n"
-        f"💎 Faol premium: <b>{premium_total}</b> ({tier_line})\n"
-        f"💳 Tasdiqlangan to'lovlar: <b>{pay_count}</b> ta\n"
-        f"⏳ Kutayotgan cheklar: <b>{pending_count}</b> ta\n"
-        f"{ad_line}"
+        f"💎 Faol premium: <b>{premium_total}</b>\n"
+        f"⭐ Sotuvlar: <b>{pay_count}</b> ta, jami <b>{pay_stars}</b> Stars\n"
         f"📢 1-kanal obunachilari: <b>{c1}</b>\n"
         f"📢 2-kanal obunachilari: <b>{c2}</b>",
         parse_mode="HTML"
@@ -1872,6 +1581,7 @@ async def broadcast_send(message: Message, state: FSMContext):
     skipped = len(all_users) - len(users)
     sent_count, failed_count = 0, 0
     status_msg = await message.answer(f"📤 Yuborilmoqda... (0/{len(users)})")
+
     for i, user_id in enumerate(users, start=1):
         try:
             await message.copy_to(chat_id=user_id)
@@ -1882,6 +1592,7 @@ async def broadcast_send(message: Message, state: FSMContext):
         if i % 20 == 0:
             await status_msg.edit_text(f"📤 Yuborilmoqda... ({i}/{len(users)})")
             await asyncio.sleep(0.5)
+
     await status_msg.edit_text(
         f"✅ Reklama yuborildi!\n\n✔️ Muvaffaqiyatli: {sent_count}\n❌ Yuborilmadi: {failed_count}\n"
         f"💎 Premium (o'tkazib yuborildi): {skipped}"
