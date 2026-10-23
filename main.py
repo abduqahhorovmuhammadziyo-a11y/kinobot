@@ -28,7 +28,8 @@ from db import (
     create_payment_request, count_pending_requests, count_approved_requests,
     approve_payment_request, reject_payment_request,
     get_ad, set_ad, has_passed_ad, mark_ad_passed, count_ad_passed,
-    get_ad_settings, set_ad_enabled
+    get_ad_settings, set_ad_enabled, set_movie_hd,
+    get_movies_without_hd, count_movies_without_hd
 )
 
 load_dotenv()
@@ -51,12 +52,21 @@ ADMIN_IDS = [8468558516]
 PREMIUM_DAYS = 30  # har bir tarif muddati (kun)
 # Tariflar: daraja -> ma'lumot. Narxlarni (so'mda) shu yerdan o'zgartiring
 PREMIUM_TIERS = {
-    1: {"name": "Standart", "emoji": "🥉", "price": 9000, "desc": "Standart kontentlarni ko'rish"},
-    2: {"name": "VIP", "emoji": "🥈", "price": 15000, "desc": "Standart + VIP kontentlarni ko'rish"},
-    3: {"name": "Ultra", "emoji": "👑", "price": 29000, "desc": "Barcha kontentlarni ko'rish"},
+    1: {"name": "Standart", "emoji": "🥉", "price": 9000, "features": [
+        "Premium kinolarni ko'rish",
+        "Videoni uzata olmaysiz (himoyalangan)",
+    ]},
+    2: {"name": "VIP", "emoji": "🥈", "price": 15000, "features": [
+        "Premium kinolarni ko'rish",
+        "Oddiy kinolarni uzata olish",
+    ]},
+    3: {"name": "Ultra", "emoji": "👑", "price": 29000, "features": [
+        "Premium kinolarni ko'rish",
+        "Barcha kinolarni uzata olish",
+    ]},
 }
-# Kontent darajalari: 0 - hamma uchun, 1..3 - shu va undan yuqori tarif uchun
-CONTENT_LEVEL_NAMES = {0: "🆓 Oddiy", 1: "🥉 Standart", 2: "🥈 VIP", 3: "👑 Ultra"}
+# Kontent turlari: 0 - hamma uchun, 1 - faqat premium obunachilar uchun
+CONTENT_LEVEL_NAMES = {0: "🆓 Oddiy", 1: "💎 Premium"}
 CARD_NUMBER = "5614 6818 5824 2039"
 CARD_OWNER = ""  # karta egasining ismi (ixtiyoriy; bo'sh qoldirsangiz ko'rsatilmaydi)
 PAYSUPPORT_MARKER = "🆘 To'lov bo'yicha murojaat"
@@ -94,6 +104,7 @@ BTN_PREMIUM_USER = "💎 Premium"
 BTN_STATS = "📊 Statistika"
 BTN_BROADCAST = "📢 Reklama yuborish"
 BTN_AD = "📣 Kirish reklamasi"
+BTN_ADD_HD = "🎞 1080p qo'shish"
 BTN_ORDER = "🎬 Kino buyurtma berish"
 BTN_ALL_MOVIES = "📂 Barcha kinolar"
 # =====================================
@@ -102,6 +113,8 @@ BTN_ALL_MOVIES = "📂 Barcha kinolar"
 class AddMovie(StatesGroup):
     waiting_code = State()
     waiting_video = State()
+    waiting_hd_choice = State()
+    waiting_hd = State()
     waiting_poster = State()
     waiting_info = State()
     waiting_premium = State()
@@ -182,6 +195,11 @@ class PayReceipt(StatesGroup):
     waiting_photo = State()
 
 
+class AddHD(StatesGroup):
+    waiting_code = State()
+    waiting_video = State()
+
+
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
@@ -207,11 +225,10 @@ def tier_label(tier: int) -> str:
 
 
 def can_access(user_id: int, level: int) -> bool:
-    """Oddiy (0) kontent hamma uchun; admin hammasini ko'radi;
-    qolganlari uchun foydalanuvchi tarifi kontent darajasidan past bo'lmasligi kerak."""
+    """Oddiy (0) kino hamma uchun; premium (1) kinoni istalgan faol tarif egasi va admin ko'radi."""
     if level <= 0 or is_admin(user_id):
         return True
-    return get_premium_tier(user_id) >= level
+    return get_premium_tier(user_id) >= 1
 
 
 def can_forward(user_id: int, level: int) -> bool:
@@ -227,11 +244,7 @@ def can_forward(user_id: int, level: int) -> bool:
 
 
 def premium_label(item: dict) -> str:
-    level = item.get("premium_level", 0)
-    if level <= 0:
-        return ""
-    t = PREMIUM_TIERS[level]
-    return f"{t['emoji']} <b>{t['name'].upper()}</b>\n\n"
+    return "💎 <b>PREMIUM</b>\n\n" if item.get("premium_level", 0) > 0 else ""
 
 
 def days_from_payload(payload: str) -> int:
@@ -243,16 +256,18 @@ def days_from_payload(payload: str) -> int:
 
 
 PREMIUM_BENEFITS = (
+    "• 🎞 1080p sifatda ko'rish (1080p versiyasi bor kinolarda)\n"
     "• Majburiy obuna va majburiy reklamasiz foydalanish\n"
     "• Reklama xabarlarisiz"
 )
 
 
 def tiers_text() -> str:
-    return "\n".join(
-        f"{t['emoji']} <b>{t['name']}</b> — {fmt_price(t['price'])}\n   {t['desc']}"
-        for t in PREMIUM_TIERS.values()
-    )
+    parts = []
+    for t in PREMIUM_TIERS.values():
+        features = "\n".join(f"   • {f}" for f in t["features"])
+        parts.append(f"{t['emoji']} <b>{t['name']}</b> — {fmt_price(t['price'])}\n{features}")
+    return "\n\n".join(parts)
 
 
 def terms_text() -> str:
@@ -290,13 +305,13 @@ def content_level_keyboard(prefix: str) -> InlineKeyboardMarkup:
     ])
 
 
-async def send_premium_offer(chat_id: int, user_id: int, locked: bool = False, need_level: int = 0):
+async def send_premium_offer(chat_id: int, user_id: int, locked: bool = False, need_level: int = 0,
+                             note: str = ""):
     info = get_premium_info(user_id)
     current = info[1] if info and info[0] > int(time.time()) else 0
-    head = ""
+    head = note
     if locked and need_level:
-        name = PREMIUM_TIERS[need_level]["name"]
-        head = f"🔒 <b>Bu {name} kontent.</b> Ko'rish uchun {name} yoki undan yuqori tarif kerak.\n\n"
+        head = "🔒 <b>Bu premium kino.</b> Ko'rish uchun premium obuna kerak.\n\n"
     if current:
         text = (
             head +
@@ -397,7 +412,7 @@ def admin_reply_panel() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_ADD_MOVIE), KeyboardButton(text=BTN_DEL_MOVIE)],
             [KeyboardButton(text=BTN_SERIES_MENU), KeyboardButton(text=BTN_PREMIUM_MENU)],
             [KeyboardButton(text=BTN_STATS), KeyboardButton(text=BTN_BROADCAST)],
-            [KeyboardButton(text=BTN_AD)],
+            [KeyboardButton(text=BTN_AD), KeyboardButton(text=BTN_ADD_HD)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Admin panel"
@@ -474,6 +489,14 @@ async def send_series_card(chat_id: int, code: str):
         await bot.send_message(chat_id, series["info"], parse_mode="HTML", reply_markup=kb)
 
 
+def movie_keyboard(movie: dict) -> InlineKeyboardMarkup:
+    if movie.get("hd_video_file_id"):
+        btn = InlineKeyboardButton(text="🎞 1080p da ko'rish", callback_data=f"hd:{movie['code']}")
+    else:
+        btn = InlineKeyboardButton(text="🚫 1080p holati yo'q", callback_data="hd_none")
+    return InlineKeyboardMarkup(inline_keyboard=[[btn]])
+
+
 async def deliver_content_private(chat_id: int, code: str, user_id: int):
     movie = get_movie(code)
     if movie:
@@ -485,7 +508,8 @@ async def deliver_content_private(chat_id: int, code: str, user_id: int):
             video=movie["video_file_id"],
             caption=movie["info"],
             parse_mode="HTML",
-            protect_content=not can_forward(user_id, movie["premium_level"])
+            protect_content=not can_forward(user_id, movie["premium_level"]),
+            reply_markup=movie_keyboard(movie)
         )
         return
     series = get_series(code)
@@ -945,6 +969,40 @@ async def get_content_by_code_group(message: Message):
         await message.answer(info, parse_mode="HTML", reply_markup=kb)
 
 
+@dp.callback_query(F.data == "hd_none")
+async def hd_none(callback: CallbackQuery):
+    await callback.answer("🚫 Bu kinoning 1080p versiyasi hozircha mavjud emas.", show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("hd:"))
+async def send_hd(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    code = callback.data.split(":", 1)[1]
+    movie = get_movie(code)
+    if not movie or not movie.get("hd_video_file_id"):
+        await callback.answer("🚫 Bu kinoning 1080p versiyasi mavjud emas.", show_alert=True)
+        return
+    if not is_admin(user_id) and get_premium_tier(user_id) < 1:
+        await callback.answer()
+        await send_premium_offer(
+            callback.message.chat.id, user_id,
+            note="🎞 <b>1080p sifatda ko'rish premium obunachilar uchun.</b>\n\n"
+        )
+        return
+    await callback.answer("📥 1080p yuborilmoqda...")
+    try:
+        await bot.send_video(
+            chat_id=callback.message.chat.id,
+            video=movie["hd_video_file_id"],
+            caption=movie["info"] + "\n\n🎞 <b>1080p</b>",
+            parse_mode="HTML",
+            protect_content=not can_forward(user_id, movie["premium_level"])
+        )
+    except Exception as e:
+        print(f"1080p yuborishda xato: {e}")
+        await callback.message.answer("⚠️ 1080p versiyani yuborib bo'lmadi. Keyinroq qayta urinib ko'ring.")
+
+
 @dp.callback_query(F.data.startswith("season:"))
 async def send_season_episodes(callback: CallbackQuery):
     _, code, season = callback.data.split(":")
@@ -1021,14 +1079,63 @@ async def add_movie_video(message: Message, state: FSMContext):
     except Exception as e:
         await message.answer(f"⚠️ Videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
         return
-    await state.update_data(video_file_id=storage_file_id)
-    await message.answer("🖼 Endi kino posterini (fon rasmini) yuboring:")
-    await state.set_state(AddMovie.waiting_poster)
+    await state.update_data(video_file_id=storage_file_id, hd_video_file_id=None)
+    await message.answer(
+        "🎞 Bu kinoning <b>1080p</b> versiyasi bormi?",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✅ Ha, bor", callback_data="hd_yes"),
+            InlineKeyboardButton(text="❌ Yo'q", callback_data="hd_no"),
+        ]])
+    )
+    await state.set_state(AddMovie.waiting_hd_choice)
 
 
 @dp.message(AddMovie.waiting_video)
 async def add_movie_video_wrong(message: Message):
     await message.answer("⚠️ Iltimos, video fayl yuboring.")
+
+
+@dp.callback_query(F.data == "hd_yes", AddMovie.waiting_hd_choice)
+async def add_movie_hd_yes(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await callback.message.edit_text("🎞 1080p versiyani yuboring:")
+    await state.set_state(AddMovie.waiting_hd)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "hd_no", AddMovie.waiting_hd_choice)
+async def add_movie_hd_no(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await callback.message.edit_text("❌ 1080p versiya yo'q.")
+    await callback.message.answer("🖼 Endi kino posterini (fon rasmini) yuboring:")
+    await state.set_state(AddMovie.waiting_poster)
+    await callback.answer()
+
+
+@dp.message(AddMovie.waiting_hd_choice)
+async def add_movie_hd_choice_wrong(message: Message):
+    await message.answer("⚠️ Iltimos, yuqoridagi tugmalardan birini bosing (yoki /restart).")
+
+
+@dp.message(AddMovie.waiting_hd, F.video)
+async def add_movie_hd(message: Message, state: FSMContext):
+    try:
+        sent = await bot.send_video(chat_id=MOVIE_STORAGE_CHANNEL_ID, video=message.video.file_id)
+        hd_file_id = sent.video.file_id
+    except Exception as e:
+        await message.answer(f"⚠️ Videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
+        return
+    await state.update_data(hd_video_file_id=hd_file_id)
+    await message.answer("✅ 1080p versiya qabul qilindi.\n\n🖼 Endi kino posterini (fon rasmini) yuboring:")
+    await state.set_state(AddMovie.waiting_poster)
+
+
+@dp.message(AddMovie.waiting_hd)
+async def add_movie_hd_wrong(message: Message):
+    await message.answer("⚠️ Iltimos, 1080p video fayl yuboring (yoki /restart).")
 
 
 @dp.message(AddMovie.waiting_poster, F.photo)
@@ -1064,7 +1171,8 @@ async def add_movie_save(callback: CallbackQuery, state: FSMContext):
     if level not in CONTENT_LEVEL_NAMES:
         return
     data = await state.get_data()
-    add_movie(data["code"], data["poster_file_id"], data["video_file_id"], data["info"], level)
+    add_movie(data["code"], data["poster_file_id"], data["video_file_id"], data["info"], level,
+              data.get("hd_video_file_id"))
     await state.clear()
     await callback.message.edit_text(
         f"✅ Kino muvaffaqiyatli saqlandi! ({CONTENT_LEVEL_NAMES[level]})\n\n🔢 Kod: <b>{data['code']}</b>",
@@ -1097,6 +1205,54 @@ async def delete_movie_code(message: Message, state: FSMContext):
         await message.answer(f"🗑 Kod <b>{code}</b> bo'yicha kino o'chirildi.", parse_mode="HTML")
     else:
         await message.answer(f"❌ Kod <b>{code}</b> bo'yicha kino topilmadi.", parse_mode="HTML")
+
+
+# ============ ADMIN: MAVJUD KINOGA 1080p QO'SHISH ============
+@dp.message(F.text == BTN_ADD_HD, default_state)
+async def add_hd_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    total = count_movies_without_hd()
+    codes = get_movies_without_hd(60)
+    if codes:
+        more = f" ... va yana {total - len(codes)} ta" if total > len(codes) else ""
+        text = f"🎞 1080p versiyasi yo'q kinolar ({total} ta):\n{', '.join(codes)}{more}\n\n"
+    else:
+        text = "✅ Barcha kinolarda 1080p versiya bor.\n\n"
+    await message.answer(text + "🔢 1080p qo'shmoqchi bo'lgan kino kodini kiriting:")
+    await state.set_state(AddHD.waiting_code)
+
+
+@dp.message(AddHD.waiting_code)
+async def add_hd_code(message: Message, state: FSMContext):
+    code = message.text.strip()
+    movie = get_movie(code)
+    if not movie:
+        await message.answer(f"❌ Bu kodli ({code}) kino topilmadi. Boshqa kod kiriting:")
+        return
+    await state.update_data(code=code)
+    note = "ℹ️ Bu kinoda 1080p allaqachon bor, yangisi uni almashtiradi.\n\n" if movie.get("hd_video_file_id") else ""
+    await message.answer(note + "🎞 1080p videoni yuboring:")
+    await state.set_state(AddHD.waiting_video)
+
+
+@dp.message(AddHD.waiting_video, F.video)
+async def add_hd_video(message: Message, state: FSMContext):
+    data = await state.get_data()
+    try:
+        sent = await bot.send_video(chat_id=MOVIE_STORAGE_CHANNEL_ID, video=message.video.file_id)
+        hd_file_id = sent.video.file_id
+    except Exception as e:
+        await message.answer(f"⚠️ Videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
+        return
+    set_movie_hd(data["code"], hd_file_id)
+    await state.clear()
+    await message.answer(f"✅ {data['code']}-kodli kinoga 1080p versiya saqlandi. Premium obunachilar uni 1080p da ko'ra oladi.")
+
+
+@dp.message(AddHD.waiting_video)
+async def add_hd_video_wrong(message: Message):
+    await message.answer("⚠️ Iltimos, video fayl yuboring.")
 
 
 # ============ QISMLARNI YIG'ISH VA SAQLASH (umumiy yordamchilar) ============
