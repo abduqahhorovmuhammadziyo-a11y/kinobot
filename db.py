@@ -111,6 +111,9 @@ def init_db():
             cur.execute(f"ALTER TABLE {table} ADD COLUMN premium_level INTEGER NOT NULL DEFAULT 0")
             # eski premium kontent -> 1-daraja (Standart): barcha pullik tariflar ko'ra oladi
             cur.execute(f"UPDATE {table} SET premium_level = 1 WHERE is_premium = 1")
+    cur.execute("PRAGMA table_info(ad_gate)")
+    if "enabled" not in [row[1] for row in cur.fetchall()]:
+        cur.execute("ALTER TABLE ad_gate ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
     conn.commit()
     conn.close()
 
@@ -468,33 +471,50 @@ def count_users() -> int:
 
 
 # ============ KIRISH REKLAMASI ============
-def get_ad():
-    """{'url', 'version', 'updated_at'} yoki None (reklama o'chiq bo'lsa)"""
+def get_ad_settings():
+    """{'url', 'version', 'updated_at', 'enabled'} yoki None (reklama hech qachon o'rnatilmagan bo'lsa)"""
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
-    cur.execute("SELECT url, version, updated_at FROM ad_gate WHERE id = 1")
+    cur.execute("SELECT url, version, updated_at, enabled FROM ad_gate WHERE id = 1")
     row = cur.fetchone()
     conn.close()
     if not row or not row[0]:
         return None
-    return {"url": row[0], "version": row[1], "updated_at": row[2]}
+    return {"url": row[0], "version": row[1], "updated_at": row[2], "enabled": bool(row[3])}
+
+
+def get_ad():
+    """Faol (yoqilgan) majburiy reklama yoki None"""
+    ad = get_ad_settings()
+    return ad if ad and ad["enabled"] else None
 
 
 def set_ad(url: str) -> int:
-    """Yangi reklama o'rnatadi (versiya +1). url bo'sh bo'lsa reklama o'chadi."""
+    """Yangi reklama o'rnatadi va yoqadi (versiya +1: hamma qaytadan o'tishi kerak)."""
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute("SELECT version FROM ad_gate WHERE id = 1")
     row = cur.fetchone()
     version = (row[0] if row else 0) + 1
     cur.execute(
-        "INSERT OR REPLACE INTO ad_gate (id, url, version, updated_at) VALUES (1, ?, ?, ?)",
+        "INSERT OR REPLACE INTO ad_gate (id, url, version, updated_at, enabled) VALUES (1, ?, ?, ?, 1)",
         (url, version, int(time.time()))
     )
     cur.execute("DELETE FROM ad_passed WHERE version < ?", (version,))
     conn.commit()
     conn.close()
     return version
+
+
+def set_ad_enabled(flag: bool) -> bool:
+    """Majburiy reklamani yoqadi/o'chiradi (havola va versiya saqlanadi)."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("UPDATE ad_gate SET enabled = ? WHERE id = 1", (1 if flag else 0,))
+    changed = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
 
 
 def has_passed_ad(user_id: int, version: int) -> bool:
