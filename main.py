@@ -316,7 +316,8 @@ async def send_premium_offer(chat_id: int, user_id: int, locked: bool = False, n
                            reply_markup=tiers_keyboard(current, need_level or 1))
 
 
-async def check_subscription(user_id: int) -> bool:
+async def check_channels(user_id: int) -> bool:
+    """Majburiy kanallarga a'zolik (admin va premium egalari tekshirilmaydi)"""
     if is_admin(user_id) or is_premium_active(user_id):
         return True
     try:
@@ -335,23 +336,59 @@ async def check_subscription(user_id: int) -> bool:
             return False
     except Exception as e:
         print(f"3-kanalni tekshirib bo'lmadi (bot u yerda admin emasmi?): {e}")
-    # Kirish reklamasi
-    ad = get_ad()
-    if ad and not has_passed_ad(user_id, ad["version"]):
-        return False
     return True
 
 
+def check_ad(user_id: int) -> bool:
+    """Majburiy reklamadan o'tganmi (reklama o'chiq bo'lsa, admin va premium egalari uchun doim True)"""
+    if is_admin(user_id) or is_premium_active(user_id):
+        return True
+    ad = get_ad()
+    return ad is None or has_passed_ad(user_id, ad["version"])
+
+
+async def check_subscription(user_id: int) -> bool:
+    return await check_channels(user_id) and check_ad(user_id)
+
+
 def subscription_keyboard() -> InlineKeyboardMarkup:
-    rows = [
+    return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📢 1-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_1.lstrip('@')}")],
         [InlineKeyboardButton(text="📢 2-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_2.lstrip('@')}")],
         [InlineKeyboardButton(text="📢 3-kanalga obuna bo'lish", url=CHANNEL_3_URL)],
-    ]
-    if get_ad():
-        rows.append([InlineKeyboardButton(text="🎁 Reklama (majburiy)", callback_data="ad_open")])
-    rows.append([InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+        [InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")],
+    ])
+
+
+AD_PROMPT_TEXT = (
+    "💙 <b>Botni qo'llab-quvvatlang!</b>\n\n"
+    "Reklamaga kirishingiz botimizning kelajagi uchun katta moliyaviy yordam bo'ladi. "
+    "Aynan shu orqali yangi kino va seriallarni sizga tekin yetkazib bera olamiz.\n\n"
+    "Hamkorligingiz uchun oldindan rahmat! 🙏\n\n"
+    "Davom etish uchun pastdagi tugmani bosing 👇"
+)
+
+
+async def send_ad_prompt(chat_id: int):
+    await bot.send_message(
+        chat_id, AD_PROMPT_TEXT, parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🎁 Reklamani ochish", callback_data="ad_open")]
+        ])
+    )
+
+
+async def pass_gate(chat_id: int, user_id: int) -> bool:
+    """1-bosqich: kanallar. 2-bosqich: majburiy reklama (alohida xabar bilan).
+    O'tmagan bo'lsa, tegishli xabarni yuboradi va False qaytaradi."""
+    if not await check_channels(user_id):
+        await bot.send_message(chat_id, SUB_REQUIRED_TEXT, reply_markup=subscription_keyboard(),
+                               parse_mode="HTML")
+        return False
+    if not check_ad(user_id):
+        await send_ad_prompt(chat_id)
+        return False
+    return True
 
 
 def admin_reply_panel() -> ReplyKeyboardMarkup:
@@ -462,9 +499,8 @@ async def deliver_content_private(chat_id: int, code: str, user_id: int):
 
 
 SUB_REQUIRED_TEXT = (
-    "🔔 <b>Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling "
-    "va reklamani ko'rib chiqing:</b>\n\n"
-    "Tayyor bo'lgach, pastdagi ✅ tugmasini bosing."
+    "🔔 <b>Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling:</b>\n\n"
+    "Obuna bo'lgach, pastdagi ✅ tugmasini bosing."
 )
 
 
@@ -472,12 +508,7 @@ SUB_REQUIRED_TEXT = (
 @dp.message(CommandStart(deep_link=True))
 async def start_deep_link(message: Message, command: CommandObject):
     add_user(message.from_user.id)
-    if not await check_subscription(message.from_user.id):
-        await message.answer(
-            SUB_REQUIRED_TEXT,
-            reply_markup=subscription_keyboard(),
-            parse_mode="HTML"
-        )
+    if not await pass_gate(message.chat.id, message.from_user.id):
         return
     await deliver_content_private(message.chat.id, command.args, message.from_user.id)
 
@@ -485,12 +516,7 @@ async def start_deep_link(message: Message, command: CommandObject):
 @dp.message(CommandStart())
 async def start_handler(message: Message):
     add_user(message.from_user.id)
-    if not await check_subscription(message.from_user.id):
-        await message.answer(
-            SUB_REQUIRED_TEXT,
-            reply_markup=subscription_keyboard(),
-            parse_mode="HTML"
-        )
+    if not await pass_gate(message.chat.id, message.from_user.id):
         return
     await message.answer(
         "🎬✨ <b>UZFILM BOT</b> ✨📺\n\n"
@@ -507,15 +533,19 @@ async def start_handler(message: Message):
 
 @dp.callback_query(F.data == "check_sub")
 async def check_sub_callback(callback: CallbackQuery):
-    if await check_subscription(callback.from_user.id):
+    user_id = callback.from_user.id
+    if not await check_channels(user_id):
+        await callback.answer("❌ Siz hali barcha kanallarga obuna bo'lmagansiz!", show_alert=True)
+        return
+    if check_ad(user_id):
         await callback.message.edit_text(
             "✅ Rahmat! Endi botdan to'liq foydalanishingiz mumkin.\n\n🔢 Kod yuboring (masalan: 1001)."
         )
-    else:
-        await callback.answer(
-            "❌ Barcha kanallarga obuna bo'lmagansiz yoki reklamani ochmagansiz!",
-            show_alert=True
-        )
+        await callback.answer()
+        return
+    await callback.message.edit_text("✅ Kanallarga obuna tasdiqlandi!")
+    await send_ad_prompt(callback.message.chat.id)
+    await callback.answer()
 
 
 # ============ KIRISH REKLAMASI (foydalanuvchi tomoni) ============
@@ -528,7 +558,7 @@ async def ad_open(callback: CallbackQuery):
     AD_OPENED[callback.from_user.id] = time.time()
     await callback.answer()
     await callback.message.answer(
-        "🎁 <b>Botdan to'liq foydalanish uchun:</b>\n\n"
+        "💙 <b>Rahmat! Reklamani ochish tartibi:</b>\n\n"
         "1️⃣ «🔗 Reklama postiga o'tish» tugmasini bosing.\n"
         "2️⃣ Postdagi <b>«Batafsil»</b> tugmasini bosing.\n"
         f"3️⃣ Sahifada <b>{AD_MIN_SECONDS} soniya</b> kutib turing.\n"
@@ -561,7 +591,8 @@ async def ad_confirm(callback: CallbackQuery):
     mark_ad_passed(callback.from_user.id, ad["version"])
     AD_OPENED.pop(callback.from_user.id, None)
     await callback.message.edit_text(
-        "✅ Rahmat! Endi «✅ Obunani tekshirish»ni bosing yoki /start yuboring."
+        "✅ Katta rahmat! Qo'llab-quvvatlaganingiz uchun minnatdormiz 💙\n\n"
+        "🔢 Endi kino yoki serial kodini yuboring (masalan: 1001)."
     )
     await callback.answer()
 
@@ -861,8 +892,7 @@ async def paysupport_message(message: Message):
 
 @dp.message(F.text == BTN_ORDER, default_state)
 async def order_button(message: Message):
-    if not await check_subscription(message.from_user.id):
-        await message.answer("🔔 Avval kanallarga obuna bo'ling: /start", reply_markup=subscription_keyboard())
+    if not await pass_gate(message.chat.id, message.from_user.id):
         return
     await message.answer(
         "🎬 Kino/serial buyurtma berish uchun kanalga o'ting:",
@@ -874,8 +904,7 @@ async def order_button(message: Message):
 
 @dp.message(F.text == BTN_ALL_MOVIES, default_state)
 async def all_movies_button(message: Message):
-    if not await check_subscription(message.from_user.id):
-        await message.answer("🔔 Avval kanallarga obuna bo'ling: /start", reply_markup=subscription_keyboard())
+    if not await pass_gate(message.chat.id, message.from_user.id):
         return
     await message.answer(
         "📂 Barcha kino va seriallarni kanalimizdan kuzatib boring:",
@@ -888,8 +917,7 @@ async def all_movies_button(message: Message):
 # ============ SHAXSIY CHAT: kod orqali kino/serial ============
 @dp.message(F.text.regexp(r"^\d+$"), F.chat.type == "private", default_state)
 async def get_content_by_code_private(message: Message):
-    if not await check_subscription(message.from_user.id):
-        await message.answer("🔔 Avval kanallarga obuna bo'ling: /start", reply_markup=subscription_keyboard())
+    if not await pass_gate(message.chat.id, message.from_user.id):
         return
     await deliver_content_private(message.chat.id, message.text.strip(), message.from_user.id)
 
