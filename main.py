@@ -210,6 +210,18 @@ def can_access(user_id: int, level: int) -> bool:
     return get_premium_tier(user_id) >= level
 
 
+def can_forward(user_id: int, level: int) -> bool:
+    """Videoni boshqaga uzatish (forward) va saqlash huquqi.
+    Admin va Ultra - hamma videoni; VIP - faqat oddiy (tekin) videolarni;
+    Standart va premiumsiz foydalanuvchilar - hech narsani uzata olmaydi."""
+    if is_admin(user_id):
+        return True
+    tier = get_premium_tier(user_id)
+    if tier >= 3:
+        return True
+    return tier == 2 and level <= 0
+
+
 def premium_label(item: dict) -> str:
     level = item.get("premium_level", 0)
     if level <= 0:
@@ -432,7 +444,7 @@ async def deliver_content_private(chat_id: int, code: str, user_id: int):
             video=movie["video_file_id"],
             caption=movie["info"],
             parse_mode="HTML",
-            protect_content=False
+            protect_content=not can_forward(user_id, movie["premium_level"])
         )
         return
     series = get_series(code)
@@ -867,11 +879,12 @@ async def send_season_episodes(callback: CallbackQuery):
         return
     await callback.answer(f"📥 {len(episodes)} ta qism yuborilmoqda...")
     await callback.message.answer(f"📺 <b>{season}-mavsum</b> — {len(episodes)} ta qism:", parse_mode="HTML")
+    protect = not can_forward(callback.from_user.id, series["premium_level"] if series else 0)
     for ep in episodes:
         await callback.message.answer_video(
             video=ep["video_file_id"],
             caption=f"📺 {season}-mavsum | 🎬 {ep['episode_number']}-qism",
-            protect_content=False
+            protect_content=protect
         )
 
 
