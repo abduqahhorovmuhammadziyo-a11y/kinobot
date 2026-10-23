@@ -1,6 +1,7 @@
 import asyncio
 import os
 import time
+from html import escape
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
@@ -26,7 +27,8 @@ from db import (
     get_payments_summary, set_content_level, get_premium_tier, get_premium_info, count_active_by_tier,
     create_payment_request, count_pending_requests, count_approved_requests,
     approve_payment_request, reject_payment_request,
-    get_ad, set_ad, has_passed_ad, mark_ad_passed, count_ad_passed
+    get_ad, set_ad, has_passed_ad, mark_ad_passed, count_ad_passed,
+    get_ad_settings, set_ad_enabled
 )
 
 load_dotenv()
@@ -62,6 +64,8 @@ PAYSUPPORT_MARKER = "🆘 To'lov bo'yicha murojaat"
 # ============ KIRISH REKLAMASI SOZLAMALARI ============
 AD_MIN_SECONDS = 15   # reklama postiga o'tgandan keyin tasdiqlash uchun minimal kutish
 AD_OPENED = {}        # {user_id: vaqt}
+AD_REFRESH_SECONDS = 12 * 3600   # reklama shuncha vaqtdan keyin adminga eslatma yuboriladi
+AD_REMINDED = set()           # eslatma yuborilgan reklama versiyalari
 
 BOT_USERNAME = None
 
@@ -563,23 +567,68 @@ async def ad_confirm(callback: CallbackQuery):
 
 
 # ============ KIRISH REKLAMASI (admin tomoni) ============
+def ad_panel_text() -> str:
+    ad = get_ad_settings()
+    if not ad:
+        return ("📣 <b>Majburiy reklama</b>\n\nHali reklama o'rnatilmagan. "
+                "«🔗 Yangi reklama qo'yish» tugmasini bosib, havolani yuboring.")
+    age = int(time.time()) - ad["updated_at"]
+    status = "🟢 YOQILGAN" if ad["enabled"] else "🔴 O'CHIRILGAN"
+    stale = ""
+    if ad["enabled"] and age >= AD_REFRESH_SECONDS:
+        stale = "\n\n⏰ <b>12 soatdan oshdi — yangi reklama qo'ying!</b>"
+    return (
+        "📣 <b>Majburiy reklama</b>\n\n"
+        f"Holat: {status}\n"
+        f"Havola: <code>{escape(ad['url'])}</code>\n"
+        f"O'rnatilgan: {fmt_time(ad['updated_at'])} ({age // 3600} soat {age % 3600 // 60} daqiqa oldin)\n"
+        f"Shu reklamadan o'tganlar: <b>{count_ad_passed(ad['version'])}</b>{stale}"
+    )
+
+
+def ad_panel_keyboard() -> InlineKeyboardMarkup:
+    ad = get_ad_settings()
+    rows = [[InlineKeyboardButton(text="🔗 Yangi reklama qo'yish", callback_data="ad_new")]]
+    if ad:
+        toggle = "🔴 Majburiy reklamani o'chirish" if ad["enabled"] else "🟢 Majburiy reklamani yoqish"
+        rows.append([InlineKeyboardButton(text=toggle, callback_data="ad_toggle")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 @dp.message(F.text == BTN_AD, default_state)
-async def ad_admin_start(message: Message, state: FSMContext):
+async def ad_admin_start(message: Message):
     if not is_admin(message.from_user.id):
         return
-    ad = get_ad()
-    if ad:
-        info = (f"Joriy reklama: {ad['url']}\n"
-                f"O'rnatilgan: {fmt_time(ad['updated_at'])}\n"
-                f"O'tganlar: {count_ad_passed(ad['version'])}\n\n")
-    else:
-        info = "Hozir reklama o'chiq.\n\n"
-    await message.answer(
-        "📣 " + info + "Kanaldagi reklama postining havolasini yuboring "
-        "(masalan: https://t.me/kanal/123).\n"
-        "Reklamani o'chirish uchun 0 yuboring."
+    await message.answer(ad_panel_text(), parse_mode="HTML", reply_markup=ad_panel_keyboard())
+
+
+@dp.callback_query(F.data == "ad_new")
+async def ad_new(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await callback.answer()
+    await callback.message.answer(
+        "🔗 Kanaldagi reklama postining havolasini yuboring (masalan: https://t.me/kanal/123).\n"
+        "Bekor qilish: /restart"
     )
     await state.set_state(SetAd.waiting_url)
+
+
+@dp.callback_query(F.data == "ad_toggle")
+async def ad_toggle(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    ad = get_ad_settings()
+    if not ad:
+        await callback.answer("Avval reklama havolasini qo'shing.", show_alert=True)
+        return
+    new_flag = not ad["enabled"]
+    set_ad_enabled(new_flag)
+    try:
+        await callback.message.edit_text(ad_panel_text(), parse_mode="HTML", reply_markup=ad_panel_keyboard())
+    except Exception:
+        pass
+    await callback.answer("🟢 Majburiy reklama yoqildi" if new_flag else "🔴 Majburiy reklama o'chirildi")
 
 
 @dp.message(SetAd.waiting_url)
@@ -587,17 +636,20 @@ async def ad_admin_save(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     text = (message.text or "").strip()
-    if text == "0":
-        set_ad("")
+    if text.startswith("/restart"):
         await state.clear()
-        await message.answer("🚫 Kirish reklamasi o'chirildi.")
+        await message.answer("🔄 Bekor qilindi.")
         return
     if not text.startswith(("http://", "https://")):
-        await message.answer("⚠️ Havola http:// yoki https:// bilan boshlanishi kerak.")
+        await message.answer("⚠️ Havola http:// yoki https:// bilan boshlanishi kerak (yoki /restart).")
         return
     version = set_ad(text)
     await state.clear()
-    await message.answer(f"✅ Yangi reklama o'rnatildi (№{version}). Endi hamma uni qaytadan ochishi kerak.")
+    await message.answer(
+        f"✅ Yangi reklama o'rnatildi va yoqildi (№{version}). "
+        "Endi hamma kino ko'rishdan oldin uni qaytadan ochishi kerak.\n\n" + ad_panel_text(),
+        parse_mode="HTML", reply_markup=ad_panel_keyboard()
+    )
 
 
 # ============ PREMIUM (foydalanuvchi tomoni) ============
@@ -869,6 +921,9 @@ async def get_content_by_code_group(message: Message):
 async def send_season_episodes(callback: CallbackQuery):
     _, code, season = callback.data.split(":")
     season = int(season)
+    if not await check_subscription(callback.from_user.id):
+        await callback.answer("🔔 Avval /start bosib, kanallar va reklamadan o'ting.", show_alert=True)
+        return
     series = get_series(code)
     if series and not can_access(callback.from_user.id, series["premium_level"]):
         await callback.answer("🔒 Bu premium kontent. Premium olish: /premium", show_alert=True)
@@ -1913,12 +1968,34 @@ async def track_block_status(event: ChatMemberUpdated):
         add_user(event.chat.id)
 
 
+async def ad_reminder_loop():
+    """Majburiy reklamaga 12 soat bo'lsa, adminlarga bir marta eslatma yuboradi."""
+    while True:
+        try:
+            ad = get_ad()
+            if ad and ad["version"] not in AD_REMINDED and time.time() - ad["updated_at"] >= AD_REFRESH_SECONDS:
+                AD_REMINDED.add(ad["version"])
+                for admin_id in ADMIN_IDS:
+                    try:
+                        await bot.send_message(
+                            admin_id,
+                            "⏰ Majburiy reklamaga 12 soat bo'ldi. Yangi reklama havolasini qo'yish vaqti!\n\n"
+                            "«📣 Kirish reklamasi» tugmasini bosing."
+                        )
+                    except Exception:
+                        pass
+        except Exception as e:
+            print(f"Reklama eslatmasida xato: {e}")
+        await asyncio.sleep(300)
+
+
 async def main():
     global BOT_USERNAME
     init_db()
     me = await bot.get_me()
     BOT_USERNAME = me.username
     print(f"Bot ishga tushdi... @{BOT_USERNAME}")
+    asyncio.create_task(ad_reminder_loop())
     await dp.start_polling(bot)
 
 
