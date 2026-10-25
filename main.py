@@ -431,6 +431,7 @@ def subscription_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="📢 2-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_2.lstrip('@')}")],
         [InlineKeyboardButton(text="📢 3-kanalga obuna bo'lish", url=CHANNEL_3_URL)],
         [InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")],
+        [InlineKeyboardButton(text="🎁 Tekin premium olish", callback_data="w_free")],
     ])
 
 
@@ -447,7 +448,8 @@ async def send_ad_prompt(chat_id: int):
     await bot.send_message(
         chat_id, AD_PROMPT_TEXT, parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🎁 Reklamani ochish", callback_data="ad_open")]
+            [InlineKeyboardButton(text="🎁 Reklamani ochish", callback_data="ad_open")],
+            [InlineKeyboardButton(text="🎁 Tekin premium olish", callback_data="w_free")],
         ])
     )
 
@@ -634,22 +636,47 @@ async def start_deep_link(message: Message, command: CommandObject):
     await deliver_content_private(message.chat.id, command.args, message.from_user.id)
 
 
+def welcome_text() -> str:
+    return (
+        "🎬✨ <b>UZFILM BOT</b> ✨📺\n\n"
+        "Assalomu alaykum! 👋 Bu bot orqali sevimli kino va seriallaringizni tez va qulay tomosha qilasiz.\n\n"
+        "<b>Bot nima qila oladi:</b>\n\n"
+        "🔢 <b>Kod bilan tomosha:</b> kino yoki serial kodini yuboring (masalan: <code>1001</code>) — "
+        "bot uni sizga yuboradi.\n\n"
+        "💎 <b>Premium:</b> maxsus premium kinolar, 1080p sifat, kino buyurtma, majburiy obuna va "
+        "reklamasiz foydalanish. Tariflar: Standart, VIP va Ultra.\n\n"
+        f"🎁 <b>Tekin premium:</b> reklama topshirig'ini bajaring yoki do'st taklif qiling — "
+        f"{TOKEN_NAME} {TOKEN_EMOJI} yig'ib, premiumni tekin oling (1 {TOKEN_EMOJI} = {fmt_price(TOKEN_VALUE_UZS)}).\n\n"
+        f"{TOKEN_EMOJI} <b>Hamyonim:</b> tokenlaringiz balansi va ular bilan premium sotib olish.\n\n"
+        "⭐ <b>Premium buyurtma:</b> premium obunachilar istalgan kino yoki serialni buyurtma qiladi.\n\n"
+        "📨 <b>Taklif / shikoyat:</b> fikringiz to'g'ridan-to'g'ri adminga boradi.\n\n"
+        "Pastdagi tugmalardan foydalaning 👇"
+    )
+
+
+def welcome_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💎 Premium", callback_data="buy_premium"),
+         InlineKeyboardButton(text="🎁 Tekin premium", callback_data="w_free")],
+        [InlineKeyboardButton(text=f"{TOKEN_EMOJI} Hamyonim", callback_data="w_wallet"),
+         InlineKeyboardButton(text="⭐ Premium buyurtma", callback_data="w_porder")],
+        [InlineKeyboardButton(text="📂 Barcha kinolar", url=f"https://t.me/{CHANNEL_1.lstrip('@')}"),
+         InlineKeyboardButton(text="🎬 Kino buyurtma", url=f"https://t.me/{CHANNEL_2.lstrip('@')}")],
+        [InlineKeyboardButton(text="📨 Taklif / shikoyat", callback_data="w_feedback")],
+    ])
+
+
 @dp.message(CommandStart())
 async def start_handler(message: Message):
-    add_user(message.from_user.id)
-    if not await pass_gate(message.chat.id, message.from_user.id):
-        return
-    await message.answer(
-        "🎬✨ <b>UZFILM BOT</b> ✨📺\n\n"
-        "Assalomu alaykum! 👋\n\n"
-        "Bu yerda sevimli kino va seriallaringizni tez va qulay tomosha qilishingiz mumkin.\n\n"
-        "🔢 Kino yoki serial kodini yuboring (masalan: <code>1001</code>) va tomosha qilishni boshlang!",
-        parse_mode="HTML"
-    )
-    if is_admin(message.from_user.id):
+    user = message.from_user
+    add_user(user.id)
+    # Tushuntirish va tugmalar obuna/reklamadan OLDIN ham ko'rsatiladi (tekin premium doim ochiq)
+    await message.answer(welcome_text(), parse_mode="HTML", reply_markup=welcome_keyboard())
+    if is_admin(user.id):
         await message.answer("👑 Admin panel pastda doim ochiq turadi.", reply_markup=admin_reply_panel())
     else:
-        await message.answer("Pastdagi tugmalardan ham foydalanishingiz mumkin 👇", reply_markup=user_reply_panel())
+        await message.answer("Pastdagi menyudan ham foydalanishingiz mumkin 👇", reply_markup=user_reply_panel())
+    await pass_gate(message.chat.id, user.id)
 
 
 @dp.callback_query(F.data == "check_sub")
@@ -1412,9 +1439,9 @@ async def request_cancel(message: Message, state: FSMContext):
 
 
 # --- Taklif / shikoyat (hamma uchun) ---
-@dp.message(F.text == BTN_FEEDBACK, F.chat.type == "private", default_state)
-async def feedback_start(message: Message, state: FSMContext):
-    await message.answer(
+async def begin_feedback(chat_id: int, state: FSMContext):
+    await bot.send_message(
+        chat_id,
         "📨 <b>Taklif, shikoyat yoki savol</b>\n\n"
         "Yozganingiz to'g'ridan-to'g'ri adminga yetkaziladi. "
         "Xabaringizni yuboring (matn, rasm yoki video).\n\n"
@@ -1422,6 +1449,11 @@ async def feedback_start(message: Message, state: FSMContext):
         parse_mode="HTML"
     )
     await state.set_state(Feedback.waiting_message)
+
+
+@dp.message(F.text == BTN_FEEDBACK, F.chat.type == "private", default_state)
+async def feedback_start(message: Message, state: FSMContext):
+    await begin_feedback(message.chat.id, state)
 
 
 @dp.message(Feedback.waiting_message)
@@ -1443,18 +1475,17 @@ async def feedback_receive(message: Message, state: FSMContext):
 
 
 # --- Premium kino buyurtma (faqat premium obunachilar) ---
-@dp.message(F.text == BTN_PREMIUM_ORDER, F.chat.type == "private", default_state)
-async def premium_order_start(message: Message, state: FSMContext):
-    user_id = message.from_user.id
+async def begin_premium_order(chat_id: int, user_id: int, state: FSMContext):
     if not (is_admin(user_id) or get_premium_tier(user_id) >= 1):
         await send_premium_offer(
-            message.chat.id, user_id,
+            chat_id, user_id,
             note="⭐ <b>Kino buyurtma qilish premium obunachilar uchun.</b>\n\n"
                  "Istalgan turdagi premium bor obunachi kino yoki serialni buyurtma qila oladi — "
                  "admin buyurtmangizni alohida ko'rib, botga qo'shadi.\n\n"
         )
         return
-    await message.answer(
+    await bot.send_message(
+        chat_id,
         "⭐ <b>Premium kino buyurtma</b>\n\n"
         "Qaysi kino yoki serialni ko'rmoqchisiz? Nomi, yili va tilini yozing (rasm ham yuborishingiz mumkin).\n\n"
         "Buyurtmangiz adminga alohida yetkaziladi, kino qo'shilganda sizga xabar beramiz.\n\n"
@@ -1462,6 +1493,11 @@ async def premium_order_start(message: Message, state: FSMContext):
         parse_mode="HTML"
     )
     await state.set_state(PremiumOrder.waiting_message)
+
+
+@dp.message(F.text == BTN_PREMIUM_ORDER, F.chat.type == "private", default_state)
+async def premium_order_start(message: Message, state: FSMContext):
+    await begin_premium_order(message.chat.id, message.from_user.id, state)
 
 
 @dp.message(PremiumOrder.waiting_message)
@@ -1549,6 +1585,32 @@ async def request_done(callback: CallbackQuery):
     except Exception:
         pass
     await callback.answer("✅ Foydalanuvchiga xabar yuborildi")
+
+
+# ============ /start TUSHUNTIRISHI OSTIDAGI TUGMALAR (obuna va reklamasiz ham ishlaydi) ============
+@dp.callback_query(F.data == "w_free")
+async def welcome_free(callback: CallbackQuery):
+    await callback.answer()
+    await callback.message.answer(free_menu_text(), parse_mode="HTML", reply_markup=free_menu_keyboard())
+
+
+@dp.callback_query(F.data == "w_wallet")
+async def welcome_wallet(callback: CallbackQuery):
+    await callback.answer()
+    user_id = callback.from_user.id
+    await callback.message.answer(wallet_text(user_id), parse_mode="HTML", reply_markup=wallet_keyboard(user_id))
+
+
+@dp.callback_query(F.data == "w_feedback")
+async def welcome_feedback(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await begin_feedback(callback.message.chat.id, state)
+
+
+@dp.callback_query(F.data == "w_porder")
+async def welcome_premium_order(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await begin_premium_order(callback.message.chat.id, callback.from_user.id, state)
 
 
 @dp.message(Command("terms"), F.chat.type == "private")
