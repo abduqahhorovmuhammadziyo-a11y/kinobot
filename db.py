@@ -157,6 +157,15 @@ def init_db():
             created_at INTEGER NOT NULL
         )
     """)
+    # Foydalanuvchi qaysi manbadan (masalan Instagram) kelgani
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_sources (
+            user_id INTEGER PRIMARY KEY,
+            source TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            passed INTEGER NOT NULL DEFAULT 0
+        )
+    """)
     # Premium darajalari (migratsiya)
     cur.execute("PRAGMA table_info(premium_users)")
     if "tier" not in [row[1] for row in cur.fetchall()]:
@@ -986,6 +995,78 @@ def count_pending_orders() -> int:
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute("SELECT COUNT(*) FROM user_requests WHERE kind = 'order' AND status = 'pending'")
+    count = cur.fetchone()[0]
+    conn.close()
+    return count
+
+
+# ============ MANBALAR (INSTAGRAM VA BOSHQALAR) ============
+def record_source(user_id: int, source: str) -> bool:
+    """Yangi foydalanuvchining manbasini yozadi (bir marta)."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT OR IGNORE INTO user_sources (user_id, source, created_at, passed) VALUES (?, ?, ?, 0)",
+        (user_id, source, int(time.time()))
+    )
+    ok = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return ok
+
+
+def has_unpassed_source(user_id: int) -> bool:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM user_sources WHERE user_id = ? AND passed = 0", (user_id,))
+    ok = cur.fetchone() is not None
+    conn.close()
+    return ok
+
+
+def mark_source_passed(user_id: int):
+    """Foydalanuvchi kanallar va majburiy reklamadan o'tganini belgilaydi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("UPDATE user_sources SET passed = 1 WHERE user_id = ? AND passed = 0", (user_id,))
+    conn.commit()
+    conn.close()
+
+
+def get_source_stats():
+    """Har bir manba bo'yicha: qo'shilgan, to'liq o'tgan, faol (bloklamagan), hozir premium, 24 soatda."""
+    now = int(time.time())
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT s.source,
+               COUNT(*) AS joined,
+               COALESCE(SUM(s.passed), 0) AS passed,
+               SUM(CASE WHEN u.user_id IS NOT NULL THEN 1 ELSE 0 END) AS active,
+               SUM(CASE WHEN p.user_id IS NOT NULL THEN 1 ELSE 0 END) AS premium,
+               SUM(CASE WHEN s.created_at > ? THEN 1 ELSE 0 END) AS last_day
+        FROM user_sources s
+        LEFT JOIN users u ON u.user_id = s.user_id
+        LEFT JOIN premium_users p ON p.user_id = s.user_id AND p.expires_at > ?
+        GROUP BY s.source
+        ORDER BY joined DESC
+        """,
+        (now - 86400, now)
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return [
+        {"source": r[0], "joined": r[1], "passed": r[2], "active": r[3], "premium": r[4], "last_day": r[5]}
+        for r in rows
+    ]
+
+
+def count_users_without_source() -> int:
+    """Manba havolasisiz kirgan (eski yoki oddiy havola) faol foydalanuvchilar soni"""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM users WHERE user_id NOT IN (SELECT user_id FROM user_sources)")
     count = cur.fetchone()[0]
     conn.close()
     return count
