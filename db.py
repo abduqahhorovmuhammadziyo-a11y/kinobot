@@ -98,6 +98,65 @@ def init_db():
             decided_at INTEGER
         )
     """)
+    # Tekin premium: takliflar va reklama topshirig'i
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS referrals (
+            user_id INTEGER PRIMARY KEY,
+            referrer_id INTEGER NOT NULL,
+            confirmed INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            confirmed_at INTEGER
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ref_rewards (
+            referrer_id INTEGER PRIMARY KEY,
+            rewarded INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ad_task (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            url TEXT,
+            version INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ad_task_done (
+            user_id INTEGER NOT NULL,
+            version INTEGER NOT NULL,
+            PRIMARY KEY (user_id, version)
+        )
+    """)
+    # uzfilmtoken hamyonlari
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS wallets (
+            user_id INTEGER PRIMARY KEY,
+            tokens INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS token_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            delta INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        )
+    """)
+    # Taklif / shikoyat / buyurtmalar
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            text TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at INTEGER NOT NULL
+        )
+    """)
     # Premium darajalari (migratsiya)
     cur.execute("PRAGMA table_info(premium_users)")
     if "tier" not in [row[1] for row in cur.fetchall()]:
@@ -114,9 +173,9 @@ def init_db():
     cur.execute("PRAGMA table_info(movies)")
     if "hd_video_file_id" not in [row[1] for row in cur.fetchall()]:
         cur.execute("ALTER TABLE movies ADD COLUMN hd_video_file_id TEXT")
-    # kontent turi endi ikkita: oddiy (0) va premium (1)
+    # kontent turlari: oddiy (0), Standart premium (1), VIP premium (2)
     for table in ("movies", "series"):
-        cur.execute(f"UPDATE {table} SET premium_level = 1 WHERE premium_level > 1")
+        cur.execute(f"UPDATE {table} SET premium_level = 2 WHERE premium_level > 2")
     cur.execute("PRAGMA table_info(ad_gate)")
     if "enabled" not in [row[1] for row in cur.fetchall()]:
         cur.execute("ALTER TABLE ad_gate ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
@@ -127,14 +186,14 @@ def init_db():
 # ============ FILMLAR ============
 def add_movie(code: str, poster_file_id: str, video_file_id: str, info: str, premium_level: int = 0,
               hd_video_file_id: str = None):
-    """premium_level: 0 - oddiy, 1 - premium. hd_video_file_id - 1080p versiya (ixtiyoriy)"""
-    level = 1 if int(premium_level) > 0 else 0
+    """premium_level: 0 - oddiy, 1 - Standart premium, 2 - VIP premium. hd_video_file_id - 1080p versiya (ixtiyoriy)"""
+    level = max(0, min(int(premium_level), 2))
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute(
         "INSERT OR REPLACE INTO movies (code, poster_file_id, video_file_id, info, is_premium, premium_level, "
         "hd_video_file_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (code, poster_file_id, video_file_id, info, level, level, hd_video_file_id)
+        (code, poster_file_id, video_file_id, info, 1 if level > 0 else 0, level, hd_video_file_id)
     )
     conn.commit()
     conn.close()
@@ -209,8 +268,8 @@ def count_movies() -> int:
 
 # ============ SERIALLAR ============
 def add_series(code: str, poster_file_id: str, info: str, seasons_count: int, premium_level: int = 0):
-    """premium_level: 0 - oddiy, 1 - premium"""
-    level = 1 if int(premium_level) > 0 else 0
+    """premium_level: 0 - oddiy, 1 - Standart premium, 2 - VIP premium"""
+    level = max(0, min(int(premium_level), 2))
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute(
@@ -461,11 +520,11 @@ def get_payments_summary():
 
 
 def set_content_level(kind: str, code: str, level: int) -> bool:
-    """Kino ('movie') yoki serialning ('series') darajasini o'rnatadi: 0 - oddiy, 1 - Standart, 2 - VIP, 3 - Ultra."""
+    """Kino ('movie') yoki serialning ('series') darajasini o'rnatadi: 0 - oddiy, 1 - Standart premium, 2 - VIP premium."""
     table = {"movie": "movies", "series": "series"}.get(kind)
     if table is None:
         raise ValueError("kind 'movie' yoki 'series' bo'lishi kerak")
-    level = 1 if int(level) > 0 else 0
+    level = max(0, min(int(level), 2))
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute(
@@ -479,12 +538,15 @@ def set_content_level(kind: str, code: str, level: int) -> bool:
 
 
 # ============ FOYDALANUVCHILAR ============
-def add_user(user_id: int):
+def add_user(user_id: int) -> bool:
+    """Yangi foydalanuvchi qo'shadi. Yangi bo'lsa True, avvaldan bor bo'lsa False qaytaradi."""
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+    is_new = cur.rowcount > 0
     conn.commit()
     conn.close()
+    return is_new
 
 
 def get_all_users():
@@ -675,3 +737,255 @@ def count_active_by_tier() -> dict:
     result = {row[0]: row[1] for row in cur.fetchall()}
     conn.close()
     return result
+
+
+# ============ TAKLIFLAR (REFERAL) ============
+def record_referral(user_id: int, referrer_id: int) -> bool:
+    """Yangi foydalanuvchini taklif qiluvchiga bog'laydi (o'zini o'zi taklif qilib bo'lmaydi,
+    taklif qiluvchi botdan foydalangan bo'lishi kerak)."""
+    if user_id == referrer_id:
+        return False
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM users WHERE user_id = ?", (referrer_id,))
+    if cur.fetchone() is None:
+        conn.close()
+        return False
+    cur.execute(
+        "INSERT OR IGNORE INTO referrals (user_id, referrer_id, confirmed, created_at) VALUES (?, ?, 0, ?)",
+        (user_id, referrer_id, int(time.time()))
+    )
+    ok = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return ok
+
+
+def get_pending_referrer(user_id: int):
+    """Hali tasdiqlanmagan taklif bo'lsa, taklif qiluvchi ID si; aks holda None."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT referrer_id FROM referrals WHERE user_id = ? AND confirmed = 0", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
+def confirm_referral(user_id: int, tokens: int):
+    """Taklifni tasdiqlaydi va taklif qiluvchiga `tokens` uzfilmtoken beradi (bitta tranzaksiyada).
+    {'referrer_id', 'confirmed', 'balance'} qaytaradi; taklif topilmasa/allaqachon tasdiqlangan bo'lsa None."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    now = int(time.time())
+    cur.execute(
+        "UPDATE referrals SET confirmed = 1, confirmed_at = ? WHERE user_id = ? AND confirmed = 0",
+        (now, user_id)
+    )
+    if cur.rowcount == 0:
+        conn.close()
+        return None
+    cur.execute("SELECT referrer_id FROM referrals WHERE user_id = ?", (user_id,))
+    referrer_id = cur.fetchone()[0]
+    balance = _add_tokens(cur, referrer_id, tokens, "referral", now)
+    cur.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id = ? AND confirmed = 1", (referrer_id,))
+    confirmed = cur.fetchone()[0]
+    conn.commit()
+    conn.close()
+    return {"referrer_id": referrer_id, "confirmed": confirmed, "balance": balance}
+
+
+def get_referral_stats(referrer_id: int) -> dict:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT COUNT(*), COALESCE(SUM(confirmed), 0) FROM referrals WHERE referrer_id = ?", (referrer_id,)
+    )
+    invited, confirmed = cur.fetchone()
+    conn.close()
+    return {"invited": invited, "confirmed": confirmed}
+
+
+# ============ REKLAMA TOPSHIRIG'I ============
+def get_ad_task_settings():
+    """{'url', 'version', 'active', 'updated_at'} yoki None (hech qachon qo'shilmagan bo'lsa)"""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT url, version, active, updated_at FROM ad_task WHERE id = 1")
+    row = cur.fetchone()
+    conn.close()
+    if not row or not row[0]:
+        return None
+    return {"url": row[0], "version": row[1], "active": bool(row[2]), "updated_at": row[3]}
+
+
+def get_ad_task():
+    """Faol topshiriq yoki None"""
+    task = get_ad_task_settings()
+    return task if task and task["active"] else None
+
+
+def set_ad_task(url: str) -> int:
+    """Yangi topshiriq qo'shadi (versiya +1: hamma yangidan bajarishi mumkin)."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT version FROM ad_task WHERE id = 1")
+    row = cur.fetchone()
+    version = (row[0] if row else 0) + 1
+    cur.execute(
+        "INSERT OR REPLACE INTO ad_task (id, url, version, active, updated_at) VALUES (1, ?, ?, 1, ?)",
+        (url, version, int(time.time()))
+    )
+    conn.commit()
+    conn.close()
+    return version
+
+
+def deactivate_ad_task() -> bool:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("UPDATE ad_task SET active = 0 WHERE id = 1")
+    changed = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
+
+
+def has_done_task(user_id: int, version: int) -> bool:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM ad_task_done WHERE user_id = ? AND version = ?", (user_id, version))
+    ok = cur.fetchone() is not None
+    conn.close()
+    return ok
+
+
+def count_task_done(version: int) -> int:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM ad_task_done WHERE version = ?", (version,))
+    count = cur.fetchone()[0]
+    conn.close()
+    return count
+
+
+def complete_ad_task(user_id: int, version: int, tokens: int):
+    """Topshiriqni bajarilgan deb belgilab, `tokens` uzfilmtoken beradi (bitta tranzaksiyada).
+    Yangi balansni qaytaradi; bu topshiriq avval bajarilgan bo'lsa None."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("INSERT OR IGNORE INTO ad_task_done (user_id, version) VALUES (?, ?)", (user_id, version))
+    if cur.rowcount == 0:
+        conn.close()
+        return None
+    balance = _add_tokens(cur, user_id, tokens, "task", int(time.time()))
+    conn.commit()
+    conn.close()
+    return balance
+
+
+# ============ UZFILMTOKEN ============
+def _add_tokens(cur, user_id: int, amount: int, reason: str, now: int) -> int:
+    """Hamyonga token qo'shadi (tranzaksiya ichida chaqiriladi). Yangi balansni qaytaradi."""
+    cur.execute(
+        "INSERT INTO wallets (user_id, tokens) VALUES (?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET tokens = tokens + excluded.tokens",
+        (user_id, amount)
+    )
+    cur.execute(
+        "INSERT INTO token_log (user_id, delta, reason, created_at) VALUES (?, ?, ?, ?)",
+        (user_id, amount, reason, now)
+    )
+    cur.execute("SELECT tokens FROM wallets WHERE user_id = ?", (user_id,))
+    return cur.fetchone()[0]
+
+
+def get_tokens(user_id: int) -> int:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT tokens FROM wallets WHERE user_id = ?", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+
+def add_tokens(user_id: int, amount: int, reason: str = "admin") -> int:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    balance = _add_tokens(cur, user_id, amount, reason, int(time.time()))
+    conn.commit()
+    conn.close()
+    return balance
+
+
+def get_total_tokens() -> int:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT COALESCE(SUM(tokens), 0) FROM wallets")
+    total = cur.fetchone()[0]
+    conn.close()
+    return total
+
+
+def spend_tokens_for_premium(user_id: int, cost: int, days: int, tier: int):
+    """Tokenlarni yechib, premiumni BITTA tranzaksiyada beradi/uzaytiradi.
+    {'expires_at', 'tier', 'balance'} qaytaradi; token yetarli bo'lmasa None."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    now = int(time.time())
+    cur.execute(
+        "UPDATE wallets SET tokens = tokens - ? WHERE user_id = ? AND tokens >= ?",
+        (cost, user_id, cost)
+    )
+    if cur.rowcount == 0:
+        conn.close()
+        return None
+    cur.execute(
+        "INSERT INTO token_log (user_id, delta, reason, created_at) VALUES (?, ?, ?, ?)",
+        (user_id, -cost, f"premium_tier_{tier}", now)
+    )
+    expiry, new_tier = _apply_premium(cur, user_id, days, tier, now)
+    cur.execute("SELECT tokens FROM wallets WHERE user_id = ?", (user_id,))
+    balance = cur.fetchone()[0]
+    conn.commit()
+    conn.close()
+    return {"expires_at": expiry, "tier": new_tier, "balance": balance}
+
+
+# ============ TAKLIF / SHIKOYAT / BUYURTMALAR ============
+def create_request(user_id: int, kind: str, text: str) -> int:
+    """kind: 'feedback' (taklif/shikoyat) yoki 'order' (premium kino buyurtmasi)"""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO user_requests (user_id, kind, text, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+        (user_id, kind, text, int(time.time()))
+    )
+    req_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return req_id
+
+
+def finish_request(req_id: int):
+    """Buyurtmani bajarilgan deb belgilaydi. Foydalanuvchi ID sini qaytaradi;
+    allaqachon bajarilgan yoki topilmasa None."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("UPDATE user_requests SET status = 'done' WHERE id = ? AND status = 'pending'", (req_id,))
+    if cur.rowcount == 0:
+        conn.close()
+        return None
+    cur.execute("SELECT user_id FROM user_requests WHERE id = ?", (req_id,))
+    user_id = cur.fetchone()[0]
+    conn.commit()
+    conn.close()
+    return user_id
+
+
+def count_pending_orders() -> int:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM user_requests WHERE kind = 'order' AND status = 'pending'")
+    count = cur.fetchone()[0]
+    conn.close()
+    return count
