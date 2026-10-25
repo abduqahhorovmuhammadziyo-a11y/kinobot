@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import time
 from html import escape
 from urllib.parse import quote
@@ -35,7 +36,8 @@ from db import (
     get_ad_task_settings, get_ad_task, set_ad_task, deactivate_ad_task,
     has_done_task, count_task_done, complete_ad_task,
     get_tokens, get_total_tokens, spend_tokens_for_premium,
-    create_request, finish_request, count_pending_orders
+    create_request, finish_request, count_pending_orders,
+    record_source, has_unpassed_source, mark_source_passed, get_source_stats, count_users_without_source
 )
 
 load_dotenv()
@@ -124,6 +126,7 @@ BTN_FREE = "🎁 Tekin premium"
 BTN_WALLET = "🪙 Hamyonim"
 BTN_FEEDBACK = "📨 Taklif / shikoyat"
 BTN_PREMIUM_ORDER = "⭐ Premium buyurtma"
+BTN_SOURCES = "🔗 Manbalar (Instagram)"
 BTN_TASK = "🎯 Reklama topshirig'i"
 BTN_ORDER = "🎬 Kino buyurtma berish"
 BTN_ALL_MOVIES = "📂 Barcha kinolar"
@@ -217,6 +220,10 @@ class PayReceipt(StatesGroup):
 
 class SetTask(StatesGroup):
     waiting_url = State()
+
+
+class SourceName(StatesGroup):
+    waiting_name = State()
 
 
 class Feedback(StatesGroup):
@@ -454,13 +461,17 @@ async def send_ad_prompt(chat_id: int):
     )
 
 
-async def try_confirm_referral(user_id: int):
-    """Taklif qilingan foydalanuvchi kanallar va majburiy reklamadan o'tgan bo'lsa, taklifni tasdiqlaydi
-    va taklif qiluvchiga token beradi."""
+async def on_gate_passed(user_id: int):
+    """Foydalanuvchi kanallar va majburiy reklamadan o'tganda chaqiriladi:
+    - manba (Instagram) statistikasida «to'liq o'tgan» deb belgilaydi;
+    - taklif qilingan bo'lsa, taklifni tasdiqlab, taklif qiluvchiga token beradi."""
     referrer_id = get_pending_referrer(user_id)
-    if not referrer_id:
+    if not referrer_id and not has_unpassed_source(user_id):
         return
     if not (await check_channels(user_id) and check_ad(user_id)):
+        return
+    mark_source_passed(user_id)
+    if not referrer_id:
         return
     result = confirm_referral(user_id, REF_REWARD_TOKENS)
     if not result:
@@ -489,7 +500,7 @@ async def pass_gate(chat_id: int, user_id: int) -> bool:
     if not check_ad(user_id):
         await send_ad_prompt(chat_id)
         return False
-    await try_confirm_referral(user_id)
+    await on_gate_passed(user_id)
     return True
 
 
@@ -500,7 +511,7 @@ def admin_reply_panel() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_SERIES_MENU), KeyboardButton(text=BTN_PREMIUM_MENU)],
             [KeyboardButton(text=BTN_STATS), KeyboardButton(text=BTN_BROADCAST)],
             [KeyboardButton(text=BTN_AD), KeyboardButton(text=BTN_ADD_HD)],
-            [KeyboardButton(text=BTN_TASK)],
+            [KeyboardButton(text=BTN_TASK), KeyboardButton(text=BTN_SOURCES)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Admin panel"
@@ -621,6 +632,14 @@ SUB_REQUIRED_TEXT = (
 @dp.message(CommandStart(deep_link=True))
 async def start_deep_link(message: Message, command: CommandObject):
     args = command.args or ""
+    if args.startswith("src_"):
+        # Instagram (yoki boshqa) havolasi: faqat yangi foydalanuvchining manbasi yoziladi
+        if add_user(message.from_user.id):
+            name = args[4:].lower()
+            if re.fullmatch(r"[a-z0-9_]{1,40}", name):
+                record_source(message.from_user.id, name)
+        await start_handler(message)
+        return
     if args.startswith("ref_"):
         # do'st taklif havolasi: faqat yangi foydalanuvchi hisobga olinadi
         if add_user(message.from_user.id):
@@ -686,7 +705,7 @@ async def check_sub_callback(callback: CallbackQuery):
         await callback.answer("❌ Siz hali barcha kanallarga obuna bo'lmagansiz!", show_alert=True)
         return
     if check_ad(user_id):
-        await try_confirm_referral(user_id)
+        await on_gate_passed(user_id)
         await callback.message.edit_text(
             "✅ Rahmat! Endi botdan to'liq foydalanishingiz mumkin.\n\n🔢 Kod yuboring (masalan: 1001)."
         )
@@ -740,7 +759,7 @@ async def ad_confirm(callback: CallbackQuery):
         return
     mark_ad_passed(callback.from_user.id, ad["version"])
     AD_OPENED.pop(callback.from_user.id, None)
-    await try_confirm_referral(callback.from_user.id)
+    await on_gate_passed(callback.from_user.id)
     await callback.message.edit_text(
         "✅ Katta rahmat! Qo'llab-quvvatlaganingiz uchun minnatdormiz 💙\n\n"
         "🔢 Endi kino yoki serial kodini yuboring (masalan: 1001)."
@@ -1611,6 +1630,96 @@ async def welcome_feedback(callback: CallbackQuery, state: FSMContext):
 async def welcome_premium_order(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     await begin_premium_order(callback.message.chat.id, callback.from_user.id, state)
+
+
+# ============ ADMIN: MANBALAR STATISTIKASI (Instagram) ============
+def source_link(name: str) -> str:
+    return f"https://t.me/{BOT_USERNAME}?start=src_{name}"
+
+
+def sources_text() -> str:
+    stats = get_source_stats()
+    lines = []
+    for r in stats:
+        lines.append(
+            f"📌 <b>{r['source']}</b>\n"
+            f"   Qo'shilgan: <b>{r['joined']}</b> (oxirgi 24 soatda: {r['last_day']})\n"
+            f"   Obuna va reklamadan o'tgan: {r['passed']}\n"
+            f"   Faol (botni bloklamagan): {r['active']}\n"
+            f"   Hozir premium: {r['premium']}"
+        )
+    body = "\n\n".join(lines) if lines else "Hali hech kim manba havolasi orqali kirmagan."
+    other = count_users_without_source()
+    return (
+        "🔗 <b>Manbalar statistikasi</b>\n\n"
+        f"{body}\n\n"
+        f"Manbasiz (eski yoki oddiy havola): <b>{other}</b>\n\n"
+        "<b>Havolalar:</b> har bir Instagram uchun alohida havola qo'ying:\n"
+        f"📸 1-instagram: <code>{source_link('insta1')}</code>\n"
+        f"📸 2-instagram: <code>{source_link('insta2')}</code>\n\n"
+        "Boshqa nom kerak bo'lsa, «➕ Yangi manba havolasi» tugmasini bosing.\n"
+        "Eslatma: odam botda «Start» tugmasini bosganda hisoblanadi; faqat havolani bosib, "
+        "Start bosmaganlar ko'rinmaydi."
+    )
+
+
+def sources_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Yangi manba havolasi", callback_data="src_new")],
+        [InlineKeyboardButton(text="🔄 Yangilash", callback_data="src_refresh")],
+    ])
+
+
+@dp.message(F.text == BTN_SOURCES, default_state)
+async def sources_open(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer(sources_text(), parse_mode="HTML", reply_markup=sources_keyboard())
+
+
+@dp.callback_query(F.data == "src_refresh")
+async def sources_refresh(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        await callback.message.edit_text(sources_text(), parse_mode="HTML", reply_markup=sources_keyboard())
+    except Exception:
+        pass
+    await callback.answer("🔄 Yangilandi")
+
+
+@dp.callback_query(F.data == "src_new")
+async def sources_new(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await callback.answer()
+    await callback.message.answer(
+        "✍️ Manba nomini yozing (faqat lotin harflari, raqam va _ ; masalan: insta1, tiktok, reklama_kanal).\n"
+        "Bekor qilish: /restart"
+    )
+    await state.set_state(SourceName.waiting_name)
+
+
+@dp.message(SourceName.waiting_name)
+async def sources_new_name(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    text = (message.text or "").strip()
+    if text.startswith("/restart"):
+        await state.clear()
+        await message.answer("🔄 Bekor qilindi.")
+        return
+    name = text.lower()
+    if not re.fullmatch(r"[a-z0-9_]{1,40}", name):
+        await message.answer("⚠️ Faqat lotin harflari, raqam va _ ishlating (40 belgigacha). Qayta yozing (yoki /restart):")
+        return
+    await state.clear()
+    await message.answer(
+        f"✅ <b>{name}</b> uchun havola:\n<code>{source_link(name)}</code>\n\n"
+        "Shu havolani Instagram profilingizga yoki postingizga qo'ying. "
+        "Statistikani «🔗 Manbalar (Instagram)» tugmasidan ko'rasiz.",
+        parse_mode="HTML"
+    )
 
 
 @dp.message(Command("terms"), F.chat.type == "private")
