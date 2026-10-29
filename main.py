@@ -2848,6 +2848,17 @@ async def toggle_content_level_wrong(message: Message):
 
 
 # ============ REKLAMA (E'LON) TANLOVI ============
+def announce_caption(item: dict, code: str) -> str:
+    """Kanal e'loni matni: kino ma'lumoti + avtomatik kino kodi va bot manzili (Telegram limiti: 1024 belgi)."""
+    label = premium_label(item)
+    footer = f"\n\n🔢 Kod: <code>{code}</code>\n🤖 Bot: @{BOT_USERNAME}"
+    info = item["info"]
+    room = 1024 - len(label) - len(footer)
+    if len(info) > room:
+        info = info[:max(room - 1, 0)].rstrip() + "…"
+    return label + info + footer
+
+
 @dp.callback_query(F.data.startswith("announce_video:"))
 async def announce_video_start(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
@@ -2879,7 +2890,7 @@ async def announce_video_receive(message: Message, state: FSMContext):
     try:
         await bot.send_video(
             chat_id=ANNOUNCE_CHANNEL, video=message.video.file_id,
-            caption=premium_label(item) + item["info"], parse_mode="HTML", reply_markup=kb
+            caption=announce_caption(item, code), parse_mode="HTML", reply_markup=kb
         )
         await message.answer("✅ Video bilan kanalga e'lon qilindi.")
     except Exception as e:
@@ -2911,7 +2922,7 @@ async def announce_photo(callback: CallbackQuery):
     try:
         await bot.send_photo(
             chat_id=ANNOUNCE_CHANNEL, photo=item["poster_file_id"],
-            caption=premium_label(item) + item["info"], parse_mode="HTML", reply_markup=kb
+            caption=announce_caption(item, code), parse_mode="HTML", reply_markup=kb
         )
         await callback.message.edit_text("✅ Rasm bilan kanalga e'lon qilindi.")
     except Exception as e:
