@@ -166,6 +166,31 @@ def init_db():
             passed INTEGER NOT NULL DEFAULT 0
         )
     """)
+    # Homiy kanallar/guruhlar (pullik obunachi qo'shish xizmati)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS sponsors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            username TEXT,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            target INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            added_at INTEGER NOT NULL,
+            finished_at INTEGER
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS sponsor_users (
+            sponsor_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            first_status TEXT NOT NULL,
+            joined INTEGER NOT NULL DEFAULT 0,
+            first_seen INTEGER NOT NULL,
+            joined_at INTEGER,
+            PRIMARY KEY (sponsor_id, user_id)
+        )
+    """)
     # Premium darajalari (migratsiya)
     cur.execute("PRAGMA table_info(premium_users)")
     if "tier" not in [row[1] for row in cur.fetchall()]:
@@ -1070,3 +1095,132 @@ def count_users_without_source() -> int:
     count = cur.fetchone()[0]
     conn.close()
     return count
+
+
+# ============ HOMIY KANALLAR / GURUHLAR ============
+def _sponsor_dict(row):
+    return {"id": row[0], "chat_id": row[1], "username": row[2], "title": row[3], "url": row[4],
+            "target": row[5], "active": bool(row[6]), "added_at": row[7], "finished_at": row[8]}
+
+
+_SPONSOR_COLS = "id, chat_id, username, title, url, target, active, added_at, finished_at"
+
+
+def add_sponsor(chat_id: int, username, title: str, url: str, target: int) -> int:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO sponsors (chat_id, username, title, url, target, active, added_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+        (chat_id, username, title, url, target, int(time.time()))
+    )
+    sponsor_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return sponsor_id
+
+
+def get_active_sponsors():
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(f"SELECT {_SPONSOR_COLS} FROM sponsors WHERE active = 1 ORDER BY id")
+    rows = [_sponsor_dict(r) for r in cur.fetchall()]
+    conn.close()
+    return rows
+
+
+def get_recent_finished_sponsors(limit: int = 5):
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(f"SELECT {_SPONSOR_COLS} FROM sponsors WHERE active = 0 ORDER BY id DESC LIMIT ?", (limit,))
+    rows = [_sponsor_dict(r) for r in cur.fetchall()]
+    conn.close()
+    return rows
+
+
+def get_sponsor(sponsor_id: int):
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(f"SELECT {_SPONSOR_COLS} FROM sponsors WHERE id = ?", (sponsor_id,))
+    row = cur.fetchone()
+    conn.close()
+    return _sponsor_dict(row) if row else None
+
+
+def find_active_sponsor_by_chat(chat_id: int):
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(f"SELECT {_SPONSOR_COLS} FROM sponsors WHERE chat_id = ? AND active = 1", (chat_id,))
+    row = cur.fetchone()
+    conn.close()
+    return _sponsor_dict(row) if row else None
+
+
+def deactivate_sponsor(sponsor_id: int) -> bool:
+    """Homiyni majburiy obunadan olib tashlaydi (statistika saqlanadi)."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE sponsors SET active = 0, finished_at = ? WHERE id = ? AND active = 1",
+        (int(time.time()), sponsor_id)
+    )
+    changed = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
+
+
+def record_sponsor_seen(sponsor_id: int, user_id: int, is_member: bool):
+    """Foydalanuvchining homiy kanalga a'zoligini qayd qiladi.
+    - Birinchi tekshiruvda a'zo bo'lsa: «oldindan a'zo» (hisobga olinmaydi).
+    - Birinchi tekshiruvda a'zo bo'lmagan, keyin a'zo bo'lsa: «bot orqali obuna bo'ldi» (bir marta hisoblanadi).
+    Yangi obuna hisoblansa {'joined_total', 'target', 'finished'} qaytaradi, aks holda None.
+    Maqsad (target) bajarilsa, homiy avtomatik o'chiriladi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    now = int(time.time())
+    cur.execute(
+        "SELECT first_status, joined FROM sponsor_users WHERE sponsor_id = ? AND user_id = ?",
+        (sponsor_id, user_id)
+    )
+    row = cur.fetchone()
+    if row is None:
+        cur.execute(
+            "INSERT INTO sponsor_users (sponsor_id, user_id, first_status, joined, first_seen) VALUES (?, ?, ?, 0, ?)",
+            (sponsor_id, user_id, "member" if is_member else "not_member", now)
+        )
+        conn.commit()
+        conn.close()
+        return None
+    if row[0] == "not_member" and row[1] == 0 and is_member:
+        cur.execute(
+            "UPDATE sponsor_users SET joined = 1, joined_at = ? WHERE sponsor_id = ? AND user_id = ?",
+            (now, sponsor_id, user_id)
+        )
+        cur.execute("SELECT COUNT(*) FROM sponsor_users WHERE sponsor_id = ? AND joined = 1", (sponsor_id,))
+        total = cur.fetchone()[0]
+        cur.execute("SELECT target FROM sponsors WHERE id = ?", (sponsor_id,))
+        target = cur.fetchone()[0]
+        finished = False
+        if target > 0 and total >= target:
+            cur.execute(
+                "UPDATE sponsors SET active = 0, finished_at = ? WHERE id = ? AND active = 1", (now, sponsor_id)
+            )
+            finished = cur.rowcount > 0
+        conn.commit()
+        conn.close()
+        return {"joined_total": total, "target": target, "finished": finished}
+    conn.close()
+    return None
+
+
+def get_sponsor_stats(sponsor_id: int) -> dict:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT COUNT(*), COALESCE(SUM(first_status = 'member'), 0), COALESCE(SUM(joined), 0) "
+        "FROM sponsor_users WHERE sponsor_id = ?",
+        (sponsor_id,)
+    )
+    seen, already, joined = cur.fetchone()
+    conn.close()
+    return {"seen": seen, "already": already, "joined": joined, "pending": seen - already - joined}
