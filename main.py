@@ -1,4 +1,5 @@
 import asyncio
+import io
 import os
 import re
 import time
@@ -12,7 +13,7 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import (
     Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery,
     ReplyKeyboardMarkup, KeyboardButton, ChatMemberUpdated,
-    LabeledPrice, PreCheckoutQuery, ForceReply
+    LabeledPrice, PreCheckoutQuery, ForceReply, BufferedInputFile
 )
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup, default_state
@@ -37,7 +38,9 @@ from db import (
     has_done_task, count_task_done, complete_ad_task,
     get_tokens, get_total_tokens, spend_tokens_for_premium,
     create_request, finish_request, count_pending_orders,
-    record_source, has_unpassed_source, mark_source_passed, get_source_stats, count_users_without_source
+    record_source, has_unpassed_source, mark_source_passed, get_source_stats, count_users_without_source,
+    add_sponsor, get_active_sponsors, get_recent_finished_sponsors, get_sponsor, find_active_sponsor_by_chat,
+    deactivate_sponsor, record_sponsor_seen, get_sponsor_stats
 )
 
 load_dotenv()
@@ -127,6 +130,7 @@ BTN_WALLET = "🪙 Hamyonim"
 BTN_FEEDBACK = "📨 Taklif / shikoyat"
 BTN_PREMIUM_ORDER = "⭐ Premium buyurtma"
 BTN_SOURCES = "🔗 Manbalar (Instagram)"
+BTN_SPONSORS = "📢 Homiy kanallar"
 BTN_TASK = "🎯 Reklama topshirig'i"
 BTN_ORDER = "🎬 Kino buyurtma berish"
 BTN_ALL_MOVIES = "📂 Barcha kinolar"
@@ -220,6 +224,12 @@ class PayReceipt(StatesGroup):
 
 class SetTask(StatesGroup):
     waiting_url = State()
+
+
+class SponsorAdd(StatesGroup):
+    waiting_chat = State()
+    waiting_url = State()
+    waiting_target = State()
 
 
 class SourceName(StatesGroup):
@@ -397,6 +407,45 @@ async def send_premium_offer(chat_id: int, user_id: int, locked: bool = False, n
                            reply_markup=tiers_keyboard(current, need_level or 1))
 
 
+SPONSOR_OK_CACHE = {}      # {(homiy_id, user_id): vaqt} - a'zo bo'lganlar uchun qisqa kesh
+SPONSOR_CACHE_TTL = 300    # soniya
+
+
+async def check_sponsors(user_id: int) -> bool:
+    """Admin qo'shgan homiy kanal/guruhlarga a'zolikni tekshiradi va «bot orqali obuna bo'lganlar»ni hisoblaydi.
+    Bot u yerda admin bo'lmasa (tekshirib bo'lmasa), hech kimni to'smaymiz."""
+    ok = True
+    for sp in get_active_sponsors():
+        key = (sp["id"], user_id)
+        if time.time() - SPONSOR_OK_CACHE.get(key, 0) < SPONSOR_CACHE_TTL:
+            continue
+        try:
+            m = await bot.get_chat_member(sp["chat_id"], user_id)
+        except Exception as e:
+            print(f"Homiy kanalni tekshirib bo'lmadi ({sp['title']}): {e}")
+            continue
+        is_member = m.status in ("creator", "administrator", "member") or (
+            m.status == "restricted" and getattr(m, "is_member", True)
+        )
+        event = record_sponsor_seen(sp["id"], user_id, is_member)
+        if is_member:
+            SPONSOR_OK_CACHE[key] = time.time()
+        else:
+            ok = False
+        if event and event["finished"]:
+            for admin_id in ADMIN_IDS:
+                try:
+                    await bot.send_message(
+                        admin_id,
+                        f"🎯 <b>{escape(sp['title'])}</b> maqsadiga yetdi: <b>{event['joined_total']}</b> ta obuna "
+                        f"(maqsad: {event['target']}).\nMajburiy obunadan avtomatik olib tashlandi.",
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    pass
+    return ok
+
+
 async def check_channels(user_id: int) -> bool:
     """Majburiy kanallarga a'zolik (admin va premium egalari tekshirilmaydi)"""
     if is_admin(user_id) or is_premium_active(user_id):
@@ -417,7 +466,7 @@ async def check_channels(user_id: int) -> bool:
             return False
     except Exception as e:
         print(f"3-kanalni tekshirib bo'lmadi (bot u yerda admin emasmi?): {e}")
-    return True
+    return await check_sponsors(user_id)
 
 
 def check_ad(user_id: int) -> bool:
@@ -433,13 +482,16 @@ async def check_subscription(user_id: int) -> bool:
 
 
 def subscription_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+    rows = [
         [InlineKeyboardButton(text="📢 1-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_1.lstrip('@')}")],
         [InlineKeyboardButton(text="📢 2-kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL_2.lstrip('@')}")],
         [InlineKeyboardButton(text="📢 3-kanalga obuna bo'lish", url=CHANNEL_3_URL)],
-        [InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")],
-        [InlineKeyboardButton(text="🎁 Tekin premium olish", callback_data="w_free")],
-    ])
+    ]
+    for sp in get_active_sponsors():
+        rows.append([InlineKeyboardButton(text=f"📢 {sp['title']}"[:50], url=sp["url"])])
+    rows.append([InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")])
+    rows.append([InlineKeyboardButton(text="🎁 Tekin premium olish", callback_data="w_free")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 AD_PROMPT_TEXT = (
@@ -512,6 +564,7 @@ def admin_reply_panel() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_STATS), KeyboardButton(text=BTN_BROADCAST)],
             [KeyboardButton(text=BTN_AD), KeyboardButton(text=BTN_ADD_HD)],
             [KeyboardButton(text=BTN_TASK), KeyboardButton(text=BTN_SOURCES)],
+            [KeyboardButton(text=BTN_SPONSORS)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Admin panel"
@@ -1723,6 +1776,230 @@ async def sources_new_name(message: Message, state: FSMContext):
     )
 
 
+# ============ ADMIN: HOMIY KANALLAR (pullik obunachi qo'shish) ============
+def sponsors_text() -> str:
+    active = get_active_sponsors()
+    lines = []
+    for i, sp in enumerate(active, start=1):
+        st = get_sponsor_stats(sp["id"])
+        goal = f"{sp['target']} ta" if sp["target"] else "cheksiz"
+        uname = f" (@{sp['username']})" if sp["username"] else ""
+        lines.append(
+            f"{i}. <b>{escape(sp['title'])}</b>{uname}\n"
+            f"   🎯 Maqsad: {goal}\n"
+            f"   ✅ Bot orqali obuna bo'lganlar: <b>{st['joined']}</b>\n"
+            f"   👀 Ko'rilganlar: {st['seen']} (oldindan a'zo: {st['already']}, "
+            f"hali obuna bo'lmagan: {st['pending']})\n"
+            f"   🕒 Qo'shilgan: {fmt_time(sp['added_at'])}"
+        )
+    body = "\n\n".join(lines) if lines else "Hozir majburiy obunada homiy kanal/guruh yo'q."
+    done = get_recent_finished_sponsors(5)
+    done_text = ""
+    if done:
+        done_lines = []
+        for sp in done:
+            st = get_sponsor_stats(sp["id"])
+            when = fmt_time(sp["finished_at"]) if sp["finished_at"] else "—"
+            done_lines.append(f"• {escape(sp['title'])}: <b>{st['joined']}</b> ta obuna ({when} gacha)")
+        done_text = "\n\n<b>Tugatilganlar (oxirgi 5 ta):</b>\n" + "\n".join(done_lines)
+    return (
+        "📢 <b>Homiy kanallar</b>\n\n"
+        f"{body}{done_text}\n\n"
+        "ℹ️ <b>Qanday hisoblanadi:</b> odam homiy kanalga <b>a'zo bo'lmagan</b> holda botga kirib, keyin "
+        "obuna bo'lib o'tsa, «bot orqali obuna bo'lgan» deb bir marta hisoblanadi. Kanalga oldindan a'zo "
+        "bo'lganlar hisobga olinmaydi.\n"
+        "Bot homiy kanal/guruhda <b>admin</b> bo'lishi shart."
+    )
+
+
+def sponsors_keyboard() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text="➕ Kanal / guruh qo'shish", callback_data="sp_add")]]
+    for sp in get_active_sponsors():
+        rows.append([InlineKeyboardButton(text=f"🗑 Olib tashlash: {sp['title']}"[:60],
+                                          callback_data=f"sp_del:{sp['id']}")])
+    rows.append([InlineKeyboardButton(text="🔄 Yangilash", callback_data="sp_refresh")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(F.text == BTN_SPONSORS, default_state)
+async def sponsors_open(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer(sponsors_text(), parse_mode="HTML", reply_markup=sponsors_keyboard())
+
+
+@dp.callback_query(F.data == "sp_refresh")
+async def sponsors_refresh(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        await callback.message.edit_text(sponsors_text(), parse_mode="HTML", reply_markup=sponsors_keyboard())
+    except Exception:
+        pass
+    await callback.answer("🔄 Yangilandi")
+
+
+@dp.callback_query(F.data == "sp_add")
+async def sponsor_add_start(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await callback.answer()
+    await callback.message.answer(
+        "➕ <b>Homiy kanal / guruh qo'shish</b>\n\n"
+        "Avval botni o'sha kanal/guruhga <b>admin</b> qiling. Keyin quyidagilardan birini yuboring:\n"
+        "• <code>@kanal_nomi</code> yoki <code>https://t.me/kanal_nomi</code>\n"
+        "• kanal/guruh ID si (masalan: <code>-1001234567890</code>)\n"
+        "• yoki o'sha kanaldan birorta xabarni shu yerga <b>forward</b> qiling (yopiq kanallar uchun)\n\n"
+        "Bekor qilish: /restart",
+        parse_mode="HTML"
+    )
+    await state.set_state(SponsorAdd.waiting_chat)
+
+
+@dp.message(SponsorAdd.waiting_chat)
+async def sponsor_add_chat(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    text = (message.text or "").strip()
+    if text.startswith("/restart"):
+        await state.clear()
+        await message.answer("🔄 Bekor qilindi.")
+        return
+    ref = None
+    origin = getattr(message, "forward_origin", None)
+    fchat = getattr(origin, "chat", None) if origin else None
+    if fchat is None:
+        fchat = getattr(message, "forward_from_chat", None)
+    if fchat is not None:
+        ref = fchat.id
+    elif text:
+        m = re.match(r"^(?:https?://)?t\.me/([A-Za-z0-9_]{4,})/?$", text)
+        if m:
+            ref = "@" + m.group(1)
+        elif re.fullmatch(r"-?\d{6,}", text):
+            ref = int(text)
+        elif re.fullmatch(r"@?[A-Za-z0-9_]{4,}", text):
+            ref = "@" + text.lstrip("@")
+    if ref is None:
+        await message.answer(
+            "⚠️ Tushunmadim. @nom, https://t.me/nom, ID yoki forward qilingan xabar yuboring "
+            "(yopiq kanal havolasi bo'lsa — undan xabar forward qiling). Yoki /restart."
+        )
+        return
+    try:
+        chat = await bot.get_chat(ref)
+    except Exception:
+        await message.answer("❌ Kanal/guruh topilmadi. Bot u yerda borligini tekshiring va qayta yuboring (yoki /restart).")
+        return
+    try:
+        me = await bot.get_me()
+        bm = await bot.get_chat_member(chat.id, me.id)
+        bot_is_admin = bm.status in ("administrator", "creator")
+    except Exception:
+        bot_is_admin = False
+    if not bot_is_admin:
+        await message.answer(
+            f"⚠️ Bot <b>{escape(chat.title or str(chat.id))}</b> da admin emas, shuning uchun a'zolikni tekshira olmaydi. "
+            "Botni admin qiling va qayta yuboring (yoki /restart).",
+            parse_mode="HTML"
+        )
+        return
+    if find_active_sponsor_by_chat(chat.id):
+        await state.clear()
+        await message.answer("ℹ️ Bu kanal/guruh allaqachon majburiy obunada.")
+        return
+    url = f"https://t.me/{chat.username}" if chat.username else getattr(chat, "invite_link", None)
+    await state.update_data(chat_id=chat.id, title=chat.title or str(chat.id), username=chat.username, url=url)
+    if url:
+        await message.answer(
+            f"✅ <b>{escape(chat.title or '')}</b> topildi.\n\n"
+            "🎯 Nechta obunachi kerak? Son yozing (0 — cheksiz). Maqsadga yetganda kanal majburiy obunadan "
+            "avtomatik olib tashlanadi.",
+            parse_mode="HTML"
+        )
+        await state.set_state(SponsorAdd.waiting_target)
+    else:
+        await message.answer("🔗 Bu yopiq kanal/guruh. Taklif havolasini yuboring (https://t.me/+...):")
+        await state.set_state(SponsorAdd.waiting_url)
+
+
+@dp.message(SponsorAdd.waiting_url)
+async def sponsor_add_url(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    text = (message.text or "").strip()
+    if text.startswith("/restart"):
+        await state.clear()
+        await message.answer("🔄 Bekor qilindi.")
+        return
+    if not text.startswith(("https://t.me/", "http://t.me/")):
+        await message.answer("⚠️ Havola https://t.me/ bilan boshlanishi kerak (yoki /restart).")
+        return
+    await state.update_data(url=text)
+    await message.answer(
+        "🎯 Nechta obunachi kerak? Son yozing (0 — cheksiz). Maqsadga yetganda kanal majburiy obunadan "
+        "avtomatik olib tashlanadi."
+    )
+    await state.set_state(SponsorAdd.waiting_target)
+
+
+@dp.message(SponsorAdd.waiting_target)
+async def sponsor_add_target(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    text = (message.text or "").strip()
+    if text.startswith("/restart"):
+        await state.clear()
+        await message.answer("🔄 Bekor qilindi.")
+        return
+    if not text.isdigit():
+        await message.answer("⚠️ Faqat son yozing (0 — cheksiz).")
+        return
+    data = await state.get_data()
+    await state.clear()
+    add_sponsor(data["chat_id"], data.get("username"), data["title"], data["url"], int(text))
+    await message.answer(
+        f"✅ <b>{escape(data['title'])}</b> majburiy obunaga qo'shildi. "
+        "Endi botdan foydalanmoqchi bo'lganlar bu kanalga ham obuna bo'lishi kerak.\n\n" + sponsors_text(),
+        parse_mode="HTML", reply_markup=sponsors_keyboard()
+    )
+
+
+@dp.callback_query(F.data.startswith("sp_del:"))
+async def sponsor_delete_ask(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    sponsor_id = int(callback.data.split(":")[1])
+    sp = get_sponsor(sponsor_id)
+    if not sp or not sp["active"]:
+        await callback.answer("ℹ️ Bu homiy allaqachon olib tashlangan.", show_alert=True)
+        return
+    st = get_sponsor_stats(sponsor_id)
+    await callback.answer()
+    await callback.message.edit_text(
+        f"🗑 <b>{escape(sp['title'])}</b> majburiy obunadan olib tashlansinmi?\n\n"
+        f"Hozirgi natija: <b>{st['joined']}</b> ta obuna (statistika saqlanadi).",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Ha, olib tashlash", callback_data=f"sp_del_ok:{sponsor_id}")],
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="sp_refresh")],
+        ])
+    )
+
+
+@dp.callback_query(F.data.startswith("sp_del_ok:"))
+async def sponsor_delete_confirm(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    sponsor_id = int(callback.data.split(":")[1])
+    deactivate_sponsor(sponsor_id)
+    try:
+        await callback.message.edit_text(sponsors_text(), parse_mode="HTML", reply_markup=sponsors_keyboard())
+    except Exception:
+        pass
+    await callback.answer("🗑 Olib tashlandi")
+
+
 @dp.message(Command("terms"), F.chat.type == "private")
 async def terms_command(message: Message):
     await message.answer(terms_text(), parse_mode="HTML")
@@ -1936,7 +2213,8 @@ async def add_movie_video(message: Message, state: FSMContext):
     except Exception as e:
         await message.answer(f"⚠️ Videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
         return
-    await state.update_data(video_file_id=storage_file_id, hd_video_file_id=None)
+    await state.update_data(video_file_id=storage_file_id, hd_video_file_id=None,
+                            auto_poster_id=video_cover_id(message.video))
     await message.answer(
         "🎞 Bu kinoning <b>1080p</b> versiyasi bormi?",
         parse_mode="HTML",
@@ -1967,8 +2245,7 @@ async def add_movie_hd_no(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         return
     await callback.message.edit_text("❌ 1080p versiya yo'q.")
-    await callback.message.answer("🖼 Endi kino posterini (fon rasmini) yuboring:")
-    await state.set_state(AddMovie.waiting_poster)
+    await ask_movie_poster(callback.message.chat.id, state)
     await callback.answer()
 
 
@@ -1986,13 +2263,77 @@ async def add_movie_hd(message: Message, state: FSMContext):
         await message.answer(f"⚠️ Videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
         return
     await state.update_data(hd_video_file_id=hd_file_id)
-    await message.answer("✅ 1080p versiya qabul qilindi.\n\n🖼 Endi kino posterini (fon rasmini) yuboring:")
-    await state.set_state(AddMovie.waiting_poster)
+    await message.answer("✅ 1080p versiya qabul qilindi.")
+    await ask_movie_poster(message.chat.id, state)
 
 
 @dp.message(AddMovie.waiting_hd)
 async def add_movie_hd_wrong(message: Message):
     await message.answer("⚠️ Iltimos, 1080p video fayl yuboring (yoki /restart).")
+
+
+def video_cover_id(video):
+    """Video ustidagi rasm (muqova yoki kichik nusxa) file_id si; yo'q bo'lsa None."""
+    cover = getattr(video, "cover", None)
+    if cover:
+        return cover[-1].file_id
+    thumb = getattr(video, "thumbnail", None) or getattr(video, "thumb", None)
+    return thumb.file_id if thumb else None
+
+
+MOVIE_INFO_PROMPT = (
+    "📝 Endi kino haqida ma'lumot kiriting.\n\n"
+    "Masalan:\n🎬 Nomi\n📅 Yili\n🌐 Tili\n🎭 Janri\n⭐ Reytingi"
+)
+
+
+async def ask_movie_poster(chat_id: int, state: FSMContext):
+    """Poster bosqichi: video ustidagi rasm bo'lsa, uni avtomatik poster qilib taklif qiladi."""
+    data = await state.get_data()
+    auto = data.get("auto_poster_id")
+    await state.set_state(AddMovie.waiting_poster)
+    if auto:
+        try:
+            buf = io.BytesIO()
+            await bot.download(auto, destination=buf)
+            sent = await bot.send_photo(
+                chat_id,
+                BufferedInputFile(buf.getvalue(), filename="poster.jpg"),
+                caption=(
+                    "🖼 <b>Video ustidagi rasm</b> kinoning fon rasmi (poster) sifatida olindi.\n\n"
+                    "✅ Shu rasm yaxshi bo'lsa, tugmani bosing.\n"
+                    "📷 Telegram video rasmini kichik o'lchamda beradi. Sifatliroq poster kerak bo'lsa, "
+                    "shu yerga rasm yuboring."
+                ),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="✅ Shu rasm yaxshi", callback_data="poster_auto")]
+                ])
+            )
+            await state.update_data(auto_poster_photo_id=sent.photo[-1].file_id)
+            return
+        except Exception as e:
+            print(f"Video rasmini poster qilib bo'lmadi: {e}")
+    await bot.send_message(chat_id, "🖼 Endi kino posterini (fon rasmini) yuboring:")
+
+
+@dp.callback_query(F.data == "poster_auto", AddMovie.waiting_poster)
+async def add_movie_poster_auto(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    data = await state.get_data()
+    photo_id = data.get("auto_poster_photo_id")
+    if not photo_id:
+        await callback.answer("❌ Poster topilmadi. Rasm yuboring.", show_alert=True)
+        return
+    await state.update_data(poster_file_id=photo_id)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(MOVIE_INFO_PROMPT)
+    await state.set_state(AddMovie.waiting_info)
+    await callback.answer("✅ Poster tanlandi")
 
 
 @dp.message(AddMovie.waiting_poster, F.photo)
