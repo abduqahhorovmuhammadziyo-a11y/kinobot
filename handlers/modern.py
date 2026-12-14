@@ -21,6 +21,7 @@ from db import (
     toggle_content_subscription,
 )
 from keyboards.modern import (
+    BTN_MENU_HOME,
     BTN_MENU_CATALOG,
     BTN_MENU_SEARCH,
     BTN_MENU_PROFILE,
@@ -43,6 +44,16 @@ async def _gate_ok(chat_id: int, user_id: int) -> bool:
     if hooks.pass_gate:
         return await hooks.pass_gate(chat_id, user_id)
     return True
+
+
+@router.message(F.text == BTN_MENU_HOME, F.chat.type == "private", default_state)
+async def home_menu_message(message: Message):
+    uid = message.from_user.id
+    await message.answer(
+        dashboard_text(uid),
+        parse_mode="HTML",
+        reply_markup=dashboard_keyboard(uid),
+    )
 
 
 @router.callback_query(F.data == "home_menu")

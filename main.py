@@ -58,7 +58,7 @@ from db import (
     record_watch, get_rating_stats, get_content_subscribers,
 )
 from keyboards.modern import (
-    BTN_MENU_CATALOG, BTN_MENU_SEARCH, BTN_MENU_PROFILE, BTN_MENU_PREMIUM,
+    BTN_MENU_HOME, BTN_MENU_CATALOG, BTN_MENU_SEARCH, BTN_MENU_PROFILE, BTN_MENU_PREMIUM,
     compact_user_reply_panel, dashboard_keyboard, movie_keyboard,
     seasons_keyboard, episodes_keyboard, episode_player_keyboard,
 )
@@ -132,7 +132,7 @@ ALL_PANEL_BUTTONS = {
     BTN_FREE, BTN_WALLET, BTN_FEEDBACK, BTN_PREMIUM_ORDER,
     BTN_SOURCES, BTN_SPONSORS, BTN_TASK, BTN_ORDER, BTN_ALL_MOVIES,
     BTN_SEARCH, BTN_CATALOG, BTN_TOP, BTN_RANDOM, BTN_FAVORITES, BTN_EDIT_CONTENT,
-    BTN_MENU_CATALOG, BTN_MENU_SEARCH, BTN_MENU_PROFILE, BTN_MENU_PREMIUM,
+    BTN_MENU_HOME, BTN_MENU_CATALOG, BTN_MENU_SEARCH, BTN_MENU_PROFILE, BTN_MENU_PREMIUM,
     BTN_QUIZ_ADMIN,
 }
 SEARCH_CACHE = {}  # {user_id: (query, results)}
@@ -363,7 +363,7 @@ def terms_text() -> str:
         "• Shu tarifni qayta to'lasangiz, muddat qo'shiladi. Yuqoriroq tarifga o'tsangiz, "
         "yangi muddat bugundan boshlanadi.\n"
         "• Muddat tugagach premium avtomatik o'chadi.\n"
-        "• To'lov bilan bog'liq muammo bo'lsa, /paysupport orqali murojaat qiling."
+        "• To'lov bilan bog'liq muammo bo'lsa, «🆘 To'lov yordami» tugmasini bosing."
     )
 
 
@@ -380,6 +380,10 @@ def tiers_keyboard(current_tier: int = 0, min_tier: int = 1) -> InlineKeyboardMa
         )])
     rows.append([InlineKeyboardButton(text=f"{TOKEN_EMOJI} Token bilan sotib olish", callback_data="wallet_open")])
     rows.append([InlineKeyboardButton(text="🎁 Tekin token yig'ish", callback_data="free_menu")])
+    rows.append([
+        InlineKeyboardButton(text="📄 Shartlar", callback_data="terms_open"),
+        InlineKeyboardButton(text="🆘 To'lov yordami", callback_data="paysupport_open"),
+    ])
     rows.append([InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -415,7 +419,7 @@ async def send_premium_offer(chat_id: int, user_id: int, locked: bool = False, n
             head = "💎 <b>PREMIUM</b>\n\n"
         text = (
             head + f"Tariflar ({PREMIUM_DAYS} kun):\n\n{tiers_text()}\n\n"
-            f"Barcha tariflarda:\n{PREMIUM_BENEFITS}\n\nShartlar: /terms"
+            f"Barcha tariflarda:\n{PREMIUM_BENEFITS}"
         )
     await bot.send_message(chat_id, text, parse_mode="HTML",
                            reply_markup=tiers_keyboard(current, need_level or 1))
@@ -930,12 +934,46 @@ async def buy_premium(callback: CallbackQuery, state: FSMContext):
         f"{owner}\n"
         "1️⃣ Yuqoridagi kartaga aynan shu summani o'tkazing.\n"
         "2️⃣ To'lov <b>chekining rasmini (skrinshot)</b> shu yerga yuboring.\n"
-        "3️⃣ Admin tekshirib, premiumni yoqadi.\n\n"
-        "Bekor qilish: /cancel",
-        parse_mode="HTML"
+        "3️⃣ Admin tekshirib, premiumni yoqadi.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="usr_cancel")],
+        ]),
     )
     await state.update_data(tier=tier)
     await state.set_state(PayReceipt.waiting_photo)
+
+
+@dp.callback_query(F.data == "usr_cancel")
+async def user_inline_cancel(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer("❌ Bekor qilindi")
+    try:
+        await callback.message.edit_text("❌ Jarayon bekor qilindi.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu")],
+        ]))
+    except Exception:
+        await callback.message.answer("❌ Jarayon bekor qilindi.")
+
+
+@dp.callback_query(F.data == "terms_open")
+async def terms_open_callback(callback: CallbackQuery):
+    await callback.answer()
+    await show_screen(callback, terms_text(), InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💎 Tariflarga qaytish", callback_data="buy_premium")],
+        [InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu")],
+    ]))
+
+
+@dp.callback_query(F.data == "paysupport_open")
+async def paysupport_open_callback(callback: CallbackQuery):
+    await callback.answer()
+    await callback.message.answer(
+        f"{PAYSUPPORT_MARKER}\n\n"
+        "Muammoingizni shu xabarga javob (reply) qilib yozing: to'lov vaqti, summasi va nima bo'lganini "
+        "bayon qiling. Admin ko'rib chiqadi.",
+        reply_markup=ForceReply(input_field_placeholder="Muammoni yozing..."),
+    )
 
 
 @dp.message(Command("cancel"), PayReceipt.waiting_photo)
@@ -985,7 +1023,12 @@ async def pay_receipt(message: Message, state: FSMContext):
 
 @dp.message(PayReceipt.waiting_photo)
 async def pay_receipt_wrong(message: Message):
-    await message.answer("⚠️ Iltimos, to'lov chekining rasmini yuboring (yoki /cancel).")
+    await message.answer(
+        "⚠️ Iltimos, to'lov chekining rasmini yuboring.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="usr_cancel")],
+        ]),
+    )
 
 
 async def mark_request_message(callback: CallbackQuery, extra: str):
@@ -1039,7 +1082,10 @@ async def pay_reject(callback: CallbackQuery):
     try:
         await bot.send_message(
             user_id,
-            "❌ To'lovingiz tasdiqlanmadi.\n\nXato bo'lgan deb o'ylasangiz, /paysupport orqali yozing."
+            "❌ To'lovingiz tasdiqlanmadi.\n\nXato bo'lgan deb o'ylasangiz, murojaat qiling:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🆘 To'lov bo'yicha murojaat", callback_data="paysupport_open")],
+            ]),
         )
     except Exception:
         pass
@@ -1254,7 +1300,10 @@ def wallet_keyboard(user_id: int) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="📣 Topshiriq", callback_data="task_open"),
         InlineKeyboardButton(text="👥 Taklif", callback_data="ref_open"),
     ])
-    rows.append([InlineKeyboardButton(text="⬅️ Orqaga", callback_data="free_menu")])
+    rows.append([
+        InlineKeyboardButton(text="⬅️ Orqaga", callback_data="free_menu"),
+        InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu"),
+    ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1492,9 +1541,11 @@ async def begin_feedback(chat_id: int, state: FSMContext):
         chat_id,
         "📨 <b>Taklif, shikoyat yoki savol</b>\n\n"
         "Yozganingiz to'g'ridan-to'g'ri adminga yetkaziladi. "
-        "Xabaringizni yuboring (matn, rasm yoki video).\n\n"
-        "Bekor qilish: /cancel",
-        parse_mode="HTML"
+        "Xabaringizni yuboring (matn, rasm yoki video):",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="usr_cancel")],
+        ]),
     )
     await state.set_state(Feedback.waiting_message)
 
@@ -1507,7 +1558,12 @@ async def feedback_start(message: Message, state: FSMContext):
 @dp.message(Feedback.waiting_message)
 async def feedback_receive(message: Message, state: FSMContext):
     if message.text and message.text.startswith("/"):
-        await message.answer("⚠️ Bu buyruq. Oddiy xabar yozing (yoki /cancel).")
+        await message.answer(
+            "⚠️ Bu buyruq. Oddiy xabar yozing.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="usr_cancel")],
+            ]),
+        )
         return
     wait = request_throttled(message.from_user.id)
     if wait:
@@ -1536,9 +1592,11 @@ async def begin_premium_order(chat_id: int, user_id: int, state: FSMContext):
         chat_id,
         "⭐ <b>Premium kino buyurtma</b>\n\n"
         "Qaysi kino yoki serialni ko'rmoqchisiz? Nomi, yili va tilini yozing (rasm ham yuborishingiz mumkin).\n\n"
-        "Buyurtmangiz adminga alohida yetkaziladi, kino qo'shilganda sizga xabar beramiz.\n\n"
-        "Bekor qilish: /cancel",
-        parse_mode="HTML"
+        "Buyurtmangiz adminga alohida yetkaziladi, kino qo'shilganda sizga xabar beramiz.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="usr_cancel")],
+        ]),
     )
     await state.set_state(PremiumOrder.waiting_message)
 
@@ -1552,11 +1610,21 @@ async def premium_order_start(message: Message, state: FSMContext):
 async def premium_order_receive(message: Message, state: FSMContext):
     user_id = message.from_user.id
     if message.text and message.text.startswith("/"):
-        await message.answer("⚠️ Bu buyruq. Kino nomini yozing (yoki /cancel).")
+        await message.answer(
+            "⚠️ Bu buyruq. Kino nomini yozing.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="usr_cancel")],
+            ]),
+        )
         return
     if not (is_admin(user_id) or get_premium_tier(user_id) >= 1):
         await state.clear()
-        await message.answer("⌛ Premiumingiz muddati tugagan. Buyurtma berish uchun premiumni yangilang: /premium")
+        await message.answer(
+            "⌛ Premiumingiz muddati tugagan. Buyurtma berish uchun premiumni yangilang:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="💎 Premium olish", callback_data="buy_premium")],
+            ]),
+        )
         return
     wait = request_throttled(user_id)
     if wait:
@@ -1639,14 +1707,14 @@ async def request_done(callback: CallbackQuery):
 @dp.callback_query(F.data == "w_free")
 async def welcome_free(callback: CallbackQuery):
     await callback.answer()
-    await callback.message.answer(free_menu_text(), parse_mode="HTML", reply_markup=free_menu_keyboard())
+    await show_screen(callback, free_menu_text(), free_menu_keyboard())
 
 
 @dp.callback_query(F.data == "w_wallet")
 async def welcome_wallet(callback: CallbackQuery):
     await callback.answer()
     user_id = callback.from_user.id
-    await callback.message.answer(wallet_text(user_id), parse_mode="HTML", reply_markup=wallet_keyboard(user_id))
+    await show_screen(callback, wallet_text(user_id), wallet_keyboard(user_id))
 
 
 @dp.callback_query(F.data == "w_feedback")

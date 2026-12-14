@@ -15,6 +15,7 @@ from db import (
 )
 from services.metadata import GENRE_CHOICES, YEAR_CHOICES, LANG_CHOICES
 
+BTN_MENU_HOME = "🏠 Bosh menyu"
 BTN_MENU_CATALOG = "🎬 Katalog"
 BTN_MENU_SEARCH = "🔍 Qidirish"
 BTN_MENU_PROFILE = "👤 Kabinetim"
@@ -22,11 +23,14 @@ BTN_MENU_PREMIUM = "💎 Premium"
 
 
 def compact_user_reply_panel() -> ReplyKeyboardMarkup:
-    """Foydalanuvchi uchun ixcham 4 tugmali zamonaviy pastki menyu."""
+    """Obunachi uchun faqat eng asosiy 3 ta tugmadan iborat ixcham pastki panel."""
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text=BTN_MENU_CATALOG), KeyboardButton(text=BTN_MENU_SEARCH)],
-            [KeyboardButton(text=BTN_MENU_PROFILE), KeyboardButton(text=BTN_MENU_PREMIUM)],
+            [
+                KeyboardButton(text=BTN_MENU_HOME),
+                KeyboardButton(text=BTN_MENU_CATALOG),
+                KeyboardButton(text=BTN_MENU_SEARCH),
+            ],
         ],
         resize_keyboard=True,
         input_field_placeholder="Kino kodi (1001) yoki nomini yozing...",

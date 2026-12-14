@@ -194,8 +194,11 @@ async def review_add_start(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AddReview.waiting_text)
     await callback.answer()
     await callback.message.answer(
-        "✍️ <b>Qisqa sharhingizni yozing</b> (300 belgigacha, spoylersiz).\n\nBekor qilish: /cancel",
+        "✍️ <b>Qisqa sharhingizni yozing</b> (300 belgigacha, spoylersiz):",
         parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="usr_cancel")],
+        ]),
     )
 
 
@@ -208,7 +211,12 @@ async def review_add_cancel(message: Message, state: FSMContext):
 @router.message(AddReview.waiting_text)
 async def review_add_save(message: Message, state: FSMContext):
     if not message.text or message.text.startswith("/"):
-        await message.answer("⚠️ Iltimos, oddiy matn shaklida sharh yozing (yoki /cancel).")
+        await message.answer(
+            "⚠️ Iltimos, oddiy matn shaklida sharh yozing.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="usr_cancel")],
+            ]),
+        )
         return
     data = await state.get_data()
     await state.clear()
