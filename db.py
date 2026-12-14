@@ -1,6 +1,8 @@
 import sqlite3
 import os
+import re
 import time
+from html import unescape
 
 DB_NAME = os.getenv("DB_PATH", "uzfilm_unified.db")
 
@@ -213,6 +215,15 @@ def init_db():
     cur.execute("PRAGMA table_info(ad_gate)")
     if "enabled" not in [row[1] for row in cur.fetchall()]:
         cur.execute("ALTER TABLE ad_gate ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS favorites (
+            user_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            code TEXT NOT NULL,
+            added_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, kind, code)
+        )
+    """)
     conn.commit()
     conn.close()
 
@@ -286,6 +297,8 @@ def delete_movie(code: str) -> bool:
     cur = conn.cursor()
     cur.execute("DELETE FROM movies WHERE code = ?", (code,))
     deleted = cur.rowcount > 0
+    if deleted:
+        cur.execute("DELETE FROM favorites WHERE kind = 'movie' AND code = ?", (code,))
     conn.commit()
     conn.close()
     return deleted
@@ -333,6 +346,8 @@ def delete_series(code: str) -> bool:
     cur.execute("DELETE FROM episodes WHERE series_code = ?", (code,))
     cur.execute("DELETE FROM series WHERE code = ?", (code,))
     deleted = cur.rowcount > 0
+    if deleted:
+        cur.execute("DELETE FROM favorites WHERE kind = 'series' AND code = ?", (code,))
     conn.commit()
     conn.close()
     return deleted
@@ -369,6 +384,22 @@ def get_episodes(series_code: str, season_number: int):
     rows = cur.fetchall()
     conn.close()
     return [{"episode_number": row[0], "video_file_id": row[1]} for row in rows]
+
+
+def get_episode(series_code: str, season_number: int, episode_number: int):
+    """Bitta qismni qaytaradi yoki topilmasa None."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT episode_number, video_file_id FROM episodes "
+        "WHERE series_code = ? AND season_number = ? AND episode_number = ?",
+        (series_code, season_number, episode_number)
+    )
+    row = cur.fetchone()
+    conn.close()
+    if row:
+        return {"episode_number": row[0], "video_file_id": row[1]}
+    return None
 
 
 def get_next_episode_number(series_code: str, season_number: int) -> int:
@@ -1224,3 +1255,152 @@ def get_sponsor_stats(sponsor_id: int) -> dict:
     seen, already, joined = cur.fetchone()
     conn.close()
     return {"seen": seen, "already": already, "joined": joined, "pending": seen - already - joined}
+
+
+# ============ QIDIRUV, KATALOG VA SEVIMLILAR ============
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def strip_html(text: str) -> str:
+    """HTML teglarini olib tashlaydi va belgilarni oddiy matnga aylantiradi."""
+    return unescape(_HTML_TAG_RE.sub(" ", text or "")).strip()
+
+
+def extract_title(info: str, code: str) -> str:
+    """Kontent tavsifidan qisqa nomni ajratib oladi."""
+    clean = unescape(_HTML_TAG_RE.sub("", info or ""))
+    for line in clean.splitlines():
+        line = line.strip()
+        if line:
+            return line if len(line) <= 45 else line[:42].rstrip() + "..."
+    return f"Kod #{code}"
+
+
+def _content_row_to_dict(kind: str, code: str, info: str, premium_level: int, poster_file_id: str) -> dict:
+    return {
+        "kind": kind,
+        "code": code,
+        "title": extract_title(info, code),
+        "info": info,
+        "premium_level": premium_level,
+        "poster_file_id": poster_file_id,
+    }
+
+
+def search_content(query: str, limit: int = 30) -> list:
+    """Kino va seriallarni nomi/tavsifi yoki kodi bo'yicha qidiradi."""
+    q = (query or "").strip().casefold()
+    if not q:
+        return []
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT 'movie', code, info, premium_level, poster_file_id, rowid FROM movies")
+    rows = cur.fetchall()
+    cur.execute("SELECT 'series', code, info, premium_level, poster_file_id, rowid FROM series")
+    rows.extend(cur.fetchall())
+    conn.close()
+
+    title_matches = []
+    body_matches = []
+    for kind, code, info, level, poster_id, rowid in rows:
+        item = _content_row_to_dict(kind, code, info, level, poster_id)
+        title_cf = item["title"].casefold()
+        if q == code.casefold() or q in title_cf:
+            title_matches.append((rowid, item))
+        elif q in strip_html(info).casefold():
+            body_matches.append((rowid, item))
+
+    title_matches.sort(key=lambda pair: pair[0], reverse=True)
+    body_matches.sort(key=lambda pair: pair[0], reverse=True)
+    combined = [item for _, item in title_matches] + [item for _, item in body_matches]
+    return combined[:limit]
+
+
+def get_latest_content(limit: int = 8, offset: int = 0) -> dict:
+    """Oxirgi qo'shilgan kino va seriallarni sahifalab qaytaradi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT (SELECT COUNT(*) FROM movies) + (SELECT COUNT(*) FROM series)")
+    total = cur.fetchone()[0]
+    cur.execute(
+        "SELECT kind, code, info, premium_level, poster_file_id FROM ("
+        "  SELECT 'movie' AS kind, code, info, premium_level, poster_file_id, added_date, rowid AS rid FROM movies "
+        "  UNION ALL "
+        "  SELECT 'series' AS kind, code, info, premium_level, poster_file_id, added_date, rowid AS rid FROM series"
+        ") ORDER BY added_date DESC, rid DESC LIMIT ? OFFSET ?",
+        (limit, offset)
+    )
+    rows = cur.fetchall()
+    conn.close()
+    items = [_content_row_to_dict(k, c, info, lvl, p) for k, c, info, lvl, p in rows]
+    return {"items": items, "total": total}
+
+
+def get_random_content():
+    """Tasodifiy bitta kino yoki serialni qaytaradi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT kind, code, info, premium_level, poster_file_id FROM ("
+        "  SELECT 'movie' AS kind, code, info, premium_level, poster_file_id FROM movies "
+        "  UNION ALL "
+        "  SELECT 'series' AS kind, code, info, premium_level, poster_file_id FROM series"
+        ") ORDER BY RANDOM() LIMIT 1"
+    )
+    row = cur.fetchone()
+    conn.close()
+    if row:
+        return _content_row_to_dict(*row)
+    return None
+
+
+def is_favorite(user_id: int, kind: str, code: str) -> bool:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM favorites WHERE user_id = ? AND kind = ? AND code = ?", (user_id, kind, code))
+    found = cur.fetchone() is not None
+    conn.close()
+    return found
+
+
+def toggle_favorite(user_id: int, kind: str, code: str) -> bool:
+    """Sevimlilarga qo'shadi yoki olib tashlaydi. Qo'shilgan bo'lsa True qaytaradi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM favorites WHERE user_id = ? AND kind = ? AND code = ?", (user_id, kind, code))
+    if cur.fetchone():
+        cur.execute("DELETE FROM favorites WHERE user_id = ? AND kind = ? AND code = ?", (user_id, kind, code))
+        added = False
+    else:
+        cur.execute(
+            "INSERT INTO favorites (user_id, kind, code, added_at) VALUES (?, ?, ?, ?)",
+            (user_id, kind, code, int(time.time()))
+        )
+        added = True
+    conn.commit()
+    conn.close()
+    return added
+
+
+def get_favorites(user_id: int, limit: int = 8, offset: int = 0) -> dict:
+    """Foydalanuvchining sevimli kino va seriallarini sahifalab qaytaradi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    base_sql = (
+        "SELECT 'movie' AS kind, m.code, m.info, m.premium_level, m.poster_file_id, f.added_at "
+        "FROM favorites f JOIN movies m ON f.kind = 'movie' AND f.code = m.code WHERE f.user_id = ? "
+        "UNION ALL "
+        "SELECT 'series' AS kind, s.code, s.info, s.premium_level, s.poster_file_id, f.added_at "
+        "FROM favorites f JOIN series s ON f.kind = 'series' AND f.code = s.code WHERE f.user_id = ?"
+    )
+    cur.execute(f"SELECT COUNT(*) FROM ({base_sql})", (user_id, user_id))
+    total = cur.fetchone()[0]
+    cur.execute(
+        f"SELECT kind, code, info, premium_level, poster_file_id FROM ({base_sql}) "
+        "ORDER BY added_at DESC LIMIT ? OFFSET ?",
+        (user_id, user_id, limit, offset)
+    )
+    rows = cur.fetchall()
+    conn.close()
+    items = [_content_row_to_dict(k, c, info, lvl, p) for k, c, info, lvl, p in rows]
+    return {"items": items, "total": total}
