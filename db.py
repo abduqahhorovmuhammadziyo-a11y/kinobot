@@ -224,6 +224,13 @@ def init_db():
             PRIMARY KEY (user_id, kind, code)
         )
     """)
+    for table in ("movies", "series"):
+        cur.execute(f"PRAGMA table_info({table})")
+        if "views" not in [row[1] for row in cur.fetchall()]:
+            cur.execute(f"ALTER TABLE {table} ADD COLUMN views INTEGER NOT NULL DEFAULT 0")
+    cur.execute("PRAGMA table_info(premium_users)")
+    if "reminded_expiry" not in [row[1] for row in cur.fetchall()]:
+        cur.execute("ALTER TABLE premium_users ADD COLUMN reminded_expiry INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -530,7 +537,7 @@ def _apply_premium(cur, user_id: int, days: int, tier: int, now: int):
         new_tier = tier
         new_expiry = now + days * 86400
     cur.execute(
-        "INSERT OR REPLACE INTO premium_users (user_id, expires_at, tier) VALUES (?, ?, ?)",
+        "INSERT OR REPLACE INTO premium_users (user_id, expires_at, tier, reminded_expiry) VALUES (?, ?, ?, 0)",
         (user_id, new_expiry, new_tier)
     )
     return new_expiry, new_tier
@@ -1336,6 +1343,88 @@ def get_latest_content(limit: int = 8, offset: int = 0) -> dict:
     return {"items": items, "total": total}
 
 
+# ============ KO'RISHLAR, ESLATMA VA TAHRIRLASH ============
+_ALLOWED_EDIT_FIELDS = {
+    "movie": {"info", "poster_file_id", "video_file_id", "hd_video_file_id"},
+    "series": {"info", "poster_file_id"},
+}
+
+
+def increment_views(kind: str, code: str):
+    """Kino yoki serial ko'rishlar sonini 1 taga oshiradi."""
+    table = "movies" if kind == "movie" else "series"
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(f"UPDATE {table} SET views = views + 1 WHERE code = ?", (code,))
+    conn.commit()
+    conn.close()
+
+
+def get_top_content(limit: int = 8, offset: int = 0) -> dict:
+    """Eng ko'p ko'rilgan kino va seriallarni sahifalab qaytaradi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT (SELECT COUNT(*) FROM movies) + (SELECT COUNT(*) FROM series)")
+    total = cur.fetchone()[0]
+    cur.execute(
+        "SELECT kind, code, info, premium_level, poster_file_id, views FROM ("
+        "  SELECT 'movie' AS kind, code, info, premium_level, poster_file_id, views, rowid AS rid FROM movies "
+        "  UNION ALL "
+        "  SELECT 'series' AS kind, code, info, premium_level, poster_file_id, views, rowid AS rid FROM series"
+        ") ORDER BY views DESC, rid DESC LIMIT ? OFFSET ?",
+        (limit, offset)
+    )
+    rows = cur.fetchall()
+    conn.close()
+    items = []
+    for k, c, info, lvl, p, views in rows:
+        item = _content_row_to_dict(k, c, info, lvl, p)
+        item["views"] = views
+        items.append(item)
+    return {"items": items, "total": total}
+
+
+def update_content_field(kind: str, code: str, field: str, value) -> bool:
+    """Kino yoki serialning ruxsat etilgan maydonini yangilaydi."""
+    if field not in _ALLOWED_EDIT_FIELDS.get(kind, ()):
+        return False
+    table = "movies" if kind == "movie" else "series"
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(f"UPDATE {table} SET {field} = ? WHERE code = ?", (value, code))
+    updated = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return updated
+
+
+def get_expiring_premium_users(within_seconds: int = 48 * 3600) -> list:
+    """Muddati `within_seconds` ichida tugaydigan va hali eslatilmagan foydalanuvchilarni qaytaradi."""
+    now = int(time.time())
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT user_id, expires_at, tier FROM premium_users "
+        "WHERE expires_at > ? AND expires_at <= ? AND reminded_expiry < expires_at",
+        (now, now + within_seconds)
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return [{"user_id": r[0], "expires_at": r[1], "tier": r[2]} for r in rows]
+
+
+def mark_premium_reminded(user_id: int, expires_at: int):
+    """Foydalanuvchiga joriy muddat bo'yicha eslatma yuborilganini belgilaydi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE premium_users SET reminded_expiry = ? WHERE user_id = ? AND reminded_expiry < ?",
+        (expires_at, user_id, expires_at)
+    )
+    conn.commit()
+    conn.close()
+
+
 def get_random_content():
     """Tasodifiy bitta kino yoki serialni qaytaradi."""
     conn = sqlite3.connect(DB_NAME)
@@ -1404,3 +1493,85 @@ def get_favorites(user_id: int, limit: int = 8, offset: int = 0) -> dict:
     conn.close()
     items = [_content_row_to_dict(k, c, info, lvl, p) for k, c, info, lvl, p in rows]
     return {"items": items, "total": total}
+
+
+# ============ KO'RISHLAR, ESLATMA VA TAHRIRLASH ============
+_ALLOWED_EDIT_FIELDS = {
+    "movie": {"info", "poster_file_id", "video_file_id", "hd_video_file_id"},
+    "series": {"info", "poster_file_id"},
+}
+
+
+def increment_views(kind: str, code: str):
+    """Kino yoki serial ko'rishlar sonini 1 taga oshiradi."""
+    table = "movies" if kind == "movie" else "series"
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(f"UPDATE {table} SET views = views + 1 WHERE code = ?", (code,))
+    conn.commit()
+    conn.close()
+
+
+def get_top_content(limit: int = 8, offset: int = 0) -> dict:
+    """Eng ko'p ko'rilgan kino va seriallarni sahifalab qaytaradi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT (SELECT COUNT(*) FROM movies) + (SELECT COUNT(*) FROM series)")
+    total = cur.fetchone()[0]
+    cur.execute(
+        "SELECT kind, code, info, premium_level, poster_file_id, views FROM ("
+        "  SELECT 'movie' AS kind, code, info, premium_level, poster_file_id, views, rowid AS rid FROM movies "
+        "  UNION ALL "
+        "  SELECT 'series' AS kind, code, info, premium_level, poster_file_id, views, rowid AS rid FROM series"
+        ") ORDER BY views DESC, rid DESC LIMIT ? OFFSET ?",
+        (limit, offset)
+    )
+    rows = cur.fetchall()
+    conn.close()
+    items = []
+    for k, c, info, lvl, p, views in rows:
+        item = _content_row_to_dict(k, c, info, lvl, p)
+        item["views"] = views
+        items.append(item)
+    return {"items": items, "total": total}
+
+
+def update_content_field(kind: str, code: str, field: str, value) -> bool:
+    """Kino yoki serialning ruxsat etilgan maydonini yangilaydi."""
+    if field not in _ALLOWED_EDIT_FIELDS.get(kind, ()):
+        return False
+    table = "movies" if kind == "movie" else "series"
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(f"UPDATE {table} SET {field} = ? WHERE code = ?", (value, code))
+    updated = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return updated
+
+
+def get_expiring_premium_users(within_seconds: int = 48 * 3600) -> list:
+    """Muddati `within_seconds` ichida tugaydigan va hali eslatilmagan foydalanuvchilarni qaytaradi."""
+    now = int(time.time())
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT user_id, expires_at, tier FROM premium_users "
+        "WHERE expires_at > ? AND expires_at <= ? AND reminded_expiry < expires_at",
+        (now, now + within_seconds)
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return [{"user_id": r[0], "expires_at": r[1], "tier": r[2]} for r in rows]
+
+
+def mark_premium_reminded(user_id: int, expires_at: int):
+    """Foydalanuvchiga joriy muddat bo'yicha eslatma yuborilganini belgilaydi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE premium_users SET reminded_expiry = ? WHERE user_id = ? AND reminded_expiry < ?",
+        (expires_at, user_id, expires_at)
+    )
+    conn.commit()
+    conn.close()

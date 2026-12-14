@@ -43,7 +43,9 @@ from db import (
     add_sponsor, get_active_sponsors, get_recent_finished_sponsors, get_sponsor, find_active_sponsor_by_chat,
     deactivate_sponsor, record_sponsor_seen, get_sponsor_stats,
     get_episode, search_content, get_latest_content, get_random_content,
-    is_favorite, toggle_favorite, get_favorites, strip_html
+    is_favorite, toggle_favorite, get_favorites, strip_html,
+    increment_views, get_top_content, update_content_field,
+    get_expiring_premium_users, mark_premium_reminded, extract_title
 )
 
 load_dotenv()
@@ -64,6 +66,7 @@ ADMIN_IDS = [8468558516]
 
 # ============ PREMIUM SOZLAMALARI ============
 PREMIUM_DAYS = 30  # har bir tarif muddati (kun)
+PREMIUM_REMIND_SECONDS = 48 * 3600  # premium tugashidan shuncha soniya oldin eslatma yuboriladi
 # Tariflar: daraja -> ma'lumot. Narxlarni (so'mda) shu yerdan o'zgartiring
 PREMIUM_TIERS = {
     1: {"name": "Standart", "emoji": "🥉", "price": 9000, "features": [
@@ -139,8 +142,10 @@ BTN_ORDER = "🎬 Kino buyurtma berish"
 BTN_ALL_MOVIES = "📂 Barcha kinolar"
 BTN_SEARCH = "🔍 Qidirish"
 BTN_CATALOG = "🆕 Yangi kinolar"
+BTN_TOP = "🔥 Top kinolar"
 BTN_RANDOM = "🎲 Tasodifiy kino"
 BTN_FAVORITES = "❤️ Sevimlilar"
+BTN_EDIT_CONTENT = "✏️ Kontent tahrirlash"
 
 ALL_PANEL_BUTTONS = {
     BTN_ADD_MOVIE, BTN_DEL_MOVIE, BTN_ADD_SERIES, BTN_DEL_SERIES,
@@ -150,7 +155,7 @@ ALL_PANEL_BUTTONS = {
     BTN_PREMIUM_USER, BTN_STATS, BTN_BROADCAST, BTN_AD, BTN_ADD_HD,
     BTN_FREE, BTN_WALLET, BTN_FEEDBACK, BTN_PREMIUM_ORDER,
     BTN_SOURCES, BTN_SPONSORS, BTN_TASK, BTN_ORDER, BTN_ALL_MOVIES,
-    BTN_SEARCH, BTN_CATALOG, BTN_RANDOM, BTN_FAVORITES,
+    BTN_SEARCH, BTN_CATALOG, BTN_TOP, BTN_RANDOM, BTN_FAVORITES, BTN_EDIT_CONTENT,
 }
 SEARCH_CACHE = {}  # {user_id: (query, results)}
 LIST_PAGE_SIZE = 8
@@ -272,6 +277,12 @@ class AdminReply(StatesGroup):
 class AddHD(StatesGroup):
     waiting_code = State()
     waiting_video = State()
+
+
+class EditContent(StatesGroup):
+    waiting_code = State()
+    waiting_field = State()
+    waiting_value = State()
 
 
 def is_admin(user_id: int) -> bool:
@@ -585,7 +596,7 @@ def admin_reply_panel() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_STATS), KeyboardButton(text=BTN_BROADCAST)],
             [KeyboardButton(text=BTN_AD), KeyboardButton(text=BTN_ADD_HD)],
             [KeyboardButton(text=BTN_TASK), KeyboardButton(text=BTN_SOURCES)],
-            [KeyboardButton(text=BTN_SPONSORS)],
+            [KeyboardButton(text=BTN_SPONSORS), KeyboardButton(text=BTN_EDIT_CONTENT)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Admin panel"
@@ -621,11 +632,11 @@ def user_reply_panel() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_SEARCH), KeyboardButton(text=BTN_CATALOG)],
-            [KeyboardButton(text=BTN_RANDOM), KeyboardButton(text=BTN_FAVORITES)],
-            [KeyboardButton(text=BTN_ORDER), KeyboardButton(text=BTN_ALL_MOVIES)],
-            [KeyboardButton(text=BTN_PREMIUM_USER), KeyboardButton(text=BTN_FREE)],
-            [KeyboardButton(text=BTN_WALLET), KeyboardButton(text=BTN_FEEDBACK)],
-            [KeyboardButton(text=BTN_PREMIUM_ORDER)],
+            [KeyboardButton(text=BTN_TOP), KeyboardButton(text=BTN_RANDOM)],
+            [KeyboardButton(text=BTN_FAVORITES), KeyboardButton(text=BTN_ORDER)],
+            [KeyboardButton(text=BTN_ALL_MOVIES), KeyboardButton(text=BTN_PREMIUM_USER)],
+            [KeyboardButton(text=BTN_FREE), KeyboardButton(text=BTN_WALLET)],
+            [KeyboardButton(text=BTN_FEEDBACK), KeyboardButton(text=BTN_PREMIUM_ORDER)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Kino kodi yoki nomini kiriting..."
@@ -726,6 +737,7 @@ async def deliver_content_private(chat_id: int, code: str, user_id: int):
             protect_content=not can_forward(user_id, movie["premium_level"]),
             reply_markup=movie_keyboard(movie, user_id=user_id)
         )
+        increment_views("movie", code)
         return
     series = get_series(code)
     if series:
@@ -733,6 +745,7 @@ async def deliver_content_private(chat_id: int, code: str, user_id: int):
             await send_premium_offer(chat_id, user_id, locked=True, need_level=series["premium_level"])
             return
         await send_series_card(chat_id, code, user_id=user_id)
+        increment_views("series", code)
         return
     await bot.send_message(chat_id, "❌ Bunday kodli kino yoki serial topilmadi.")
 
@@ -792,15 +805,16 @@ def welcome_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔍 Qidirish", switch_inline_query_current_chat=""),
          InlineKeyboardButton(text="🆕 Yangi kinolar", callback_data="cat:0")],
-        [InlineKeyboardButton(text="🎲 Tasodifiy kino", callback_data="rand_content"),
-         InlineKeyboardButton(text="❤️ Sevimlilar", callback_data="fav_list:0")],
-        [InlineKeyboardButton(text="💎 Premium", callback_data="buy_premium"),
-         InlineKeyboardButton(text="🎁 Tekin premium", callback_data="w_free")],
-        [InlineKeyboardButton(text=f"{TOKEN_EMOJI} Hamyonim", callback_data="w_wallet"),
-         InlineKeyboardButton(text="⭐ Premium buyurtma", callback_data="w_porder")],
+        [InlineKeyboardButton(text="🔥 Top kinolar", callback_data="top:0"),
+         InlineKeyboardButton(text="🎲 Tasodifiy kino", callback_data="rand_content")],
+        [InlineKeyboardButton(text="❤️ Sevimlilar", callback_data="fav_list:0"),
+         InlineKeyboardButton(text="💎 Premium", callback_data="buy_premium")],
+        [InlineKeyboardButton(text="🎁 Tekin premium", callback_data="w_free"),
+         InlineKeyboardButton(text=f"{TOKEN_EMOJI} Hamyonim", callback_data="w_wallet")],
+        [InlineKeyboardButton(text="⭐ Premium buyurtma", callback_data="w_porder"),
+         InlineKeyboardButton(text="📨 Taklif / shikoyat", callback_data="w_feedback")],
         [InlineKeyboardButton(text="📂 Barcha kinolar", url=f"https://t.me/{CHANNEL_1.lstrip('@')}"),
          InlineKeyboardButton(text="🎬 Kino buyurtma", url=f"https://t.me/{CHANNEL_2.lstrip('@')}")],
-        [InlineKeyboardButton(text="📨 Taklif / shikoyat", callback_data="w_feedback")],
     ])
 
 
@@ -3484,6 +3498,13 @@ async def panel_stats(message: Message):
         c2 = await bot.get_chat_member_count(CHANNEL_2)
     except Exception:
         c2 = "—"
+    top_data = get_top_content(limit=5, offset=0)
+    top_lines = [
+        f"  {idx}. {escape(it['title'])} [<code>{escape(it['code'])}</code>] — 👁 <b>{it['views']}</b>"
+        for idx, it in enumerate(top_data["items"], start=1)
+        if it["views"] > 0
+    ]
+    top_block = ("\n\n🔥 <b>Eng ko'p ko'rilganlar:</b>\n" + "\n".join(top_lines)) if top_lines else ""
     await message.answer(
         "📊 <b>Statistika</b>\n\n"
         f"🎬 Filmlar soni: <b>{movies_total}</b>\n"
@@ -3496,9 +3517,130 @@ async def panel_stats(message: Message):
         f"⏳ Kutayotgan cheklar: <b>{pending_count}</b> ta\n"
         f"{ad_line}"
         f"📢 1-kanal obunachilari: <b>{c1}</b>\n"
-        f"📢 2-kanal obunachilari: <b>{c2}</b>",
+        f"📢 2-kanal obunachilari: <b>{c2}</b>"
+        f"{top_block}",
         parse_mode="HTML"
     )
+
+
+# ============ ADMIN: KONTENTNI TAHRIRLASH ============
+EDIT_FIELD_PROMPTS = {
+    "info": "📝 Yangi tavsif matnini yuboring:",
+    "poster_file_id": "🖼 Yangi poster rasmini yuboring:",
+    "video_file_id": "🎬 Yangi asosiy video faylni yuboring:",
+    "hd_video_file_id": "🎞 Yangi 1080p video faylni yuboring:",
+}
+
+
+def _edit_fields_keyboard(kind: str) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text="📝 Tavsif (info)", callback_data="ec_fld:info"),
+         InlineKeyboardButton(text="🖼 Poster", callback_data="ec_fld:poster_file_id")],
+    ]
+    if kind == "movie":
+        rows.append([
+            InlineKeyboardButton(text="🎬 Asosiy video", callback_data="ec_fld:video_file_id"),
+            InlineKeyboardButton(text="🎞 1080p video", callback_data="ec_fld:hd_video_file_id"),
+        ])
+    rows.append([InlineKeyboardButton(text="❌ Bekor qilish", callback_data="ec_cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(F.text == BTN_EDIT_CONTENT, default_state)
+async def edit_content_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer("✏️ <b>KONTENT TAHRIRLASH</b>\n\n🔢 Kino yoki serial kodini kiriting (bekor qilish: /restart):",
+                         parse_mode="HTML")
+    await state.set_state(EditContent.waiting_code)
+
+
+@dp.message(EditContent.waiting_code)
+async def edit_content_code(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("⚠️ Iltimos, kodni matn ko'rinishida kiriting (yoki /restart).")
+        return
+    code = message.text.strip()
+    movie = get_movie(code)
+    if movie:
+        kind, item = "movie", movie
+    else:
+        series = get_series(code)
+        if not series:
+            await message.answer("❌ Bunday kodli kino yoki serial topilmadi. Qayta urinib ko'ring (yoki /restart):")
+            return
+        kind, item = "series", series
+    title = extract_title(item["info"], code)
+    await state.update_data(edit_kind=kind, edit_code=code)
+    await state.set_state(EditContent.waiting_field)
+    kind_txt = "🎬 Kino" if kind == "movie" else "📺 Serial"
+    await message.answer(
+        f"{kind_txt}: <b>{escape(title)}</b> [<code>{escape(code)}</code>]\n\n"
+        "Qaysi qismini o'zgartiramiz?",
+        parse_mode="HTML",
+        reply_markup=_edit_fields_keyboard(kind)
+    )
+
+
+@dp.callback_query(F.data == "ec_cancel", StateFilter(EditContent.waiting_field, EditContent.waiting_value))
+async def edit_content_cancel(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("🚫 Kontent tahrirlash bekor qilindi.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("ec_fld:"), EditContent.waiting_field)
+async def edit_content_field(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    field = callback.data.split(":", 1)[1]
+    if field not in EDIT_FIELD_PROMPTS:
+        return
+    await state.update_data(edit_field=field)
+    await state.set_state(EditContent.waiting_value)
+    await callback.message.edit_text(
+        f"{EDIT_FIELD_PROMPTS[field]}\n\n<i>Bekor qilish: /restart</i>",
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@dp.message(EditContent.waiting_field)
+async def edit_content_field_wrong(message: Message):
+    await message.answer("⚠️ Iltimos, yuqoridagi tugmalardan birini tanlang (yoki /restart).")
+
+
+@dp.message(EditContent.waiting_value)
+async def edit_content_save(message: Message, state: FSMContext):
+    data = await state.get_data()
+    kind, code, field = data["edit_kind"], data["edit_code"], data["edit_field"]
+    if field == "info":
+        if not message.text:
+            await message.answer("⚠️ Iltimos, yangi tavsif matnini yuboring.")
+            return
+        value = message.text
+    elif field == "poster_file_id":
+        if not message.photo:
+            await message.answer("⚠️ Iltimos, rasm (poster) yuboring.")
+            return
+        value = message.photo[-1].file_id
+    else:
+        if not message.video:
+            await message.answer("⚠️ Iltimos, video fayl yuboring.")
+            return
+        try:
+            sent = await bot.send_video(chat_id=MOVIE_STORAGE_CHANNEL_ID, video=message.video.file_id)
+            value = sent.video.file_id
+        except Exception as e:
+            await message.answer(f"⚠️ Videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
+            return
+
+    ok = update_content_field(kind, code, field, value)
+    await state.clear()
+    if ok:
+        await message.answer(f"✅ Kod <b>{escape(code)}</b> muvaffaqiyatli yangilandi!", parse_mode="HTML")
+    else:
+        await message.answer("❌ Yangilab bo'lmadi (kontent topilmadi).")
 
 
 # ============ REKLAMA (BROADCAST) ============
@@ -3536,12 +3678,14 @@ async def broadcast_send(message: Message, state: FSMContext):
 
 
 # ============ QIDIRUV, KATALOG, TASODIFIY VA SEVIMLILAR ============
-def _content_list_markup(items: list, page: int, total: int, page_size: int, page_prefix: str) -> InlineKeyboardMarkup:
+def _content_list_markup(items: list, page: int, total: int, page_size: int, page_prefix: str,
+                         show_views: bool = False) -> InlineKeyboardMarkup:
     rows = []
     for item in items:
         icon = "🎬" if item["kind"] == "movie" else "📺"
         lock = " 🔒" if item["premium_level"] > 0 else ""
-        label = f"{icon}{lock} {item['title']} [{item['code']}]"
+        views_txt = f" (👁 {item.get('views', 0)})" if show_views else ""
+        label = f"{icon}{lock} {item['title']} [{item['code']}]{views_txt}"
         rows.append([InlineKeyboardButton(text=label[:60], callback_data=f"pick:{item['code']}")])
     total_pages = max(1, (total + page_size - 1) // page_size)
     if total_pages > 1:
@@ -3647,6 +3791,43 @@ async def catalog_page_callback(callback: CallbackQuery):
         return
     page = int(callback.data.split(":", 1)[1])
     await _show_catalog(callback, callback.from_user.id, page=page)
+
+
+async def _show_top(target, page: int = 0):
+    data = get_top_content(limit=LIST_PAGE_SIZE, offset=page * LIST_PAGE_SIZE)
+    total, items = data["total"], data["items"]
+    if not total:
+        msg = "📂 Hozircha bazada kino yoki serial yo'q."
+        if isinstance(target, CallbackQuery):
+            await target.answer(msg, show_alert=True)
+        else:
+            await target.answer(msg)
+        return
+    if not items and page > 0:
+        page = 0
+        items = get_top_content(limit=LIST_PAGE_SIZE, offset=0)["items"]
+    kb = _content_list_markup(items, page, total, LIST_PAGE_SIZE, "top", show_views=True)
+    await _send_or_edit_list(
+        target,
+        "🔥 <b>Eng ko'p ko'rilgan kino va seriallar</b>\n\nKeraklisini tanlang:",
+        kb
+    )
+
+
+@dp.message(F.text == BTN_TOP, F.chat.type == "private", default_state)
+async def top_button(message: Message):
+    if not await pass_gate(message.chat.id, message.from_user.id):
+        return
+    await _show_top(message, page=0)
+
+
+@dp.callback_query(F.data.startswith("top:"))
+async def top_page_callback(callback: CallbackQuery):
+    if not await pass_gate(callback.message.chat.id, callback.from_user.id):
+        await callback.answer()
+        return
+    page = int(callback.data.split(":", 1)[1])
+    await _show_top(callback, page=page)
 
 
 @dp.message(F.text == BTN_FAVORITES, F.chat.type == "private", default_state)
@@ -3809,6 +3990,35 @@ async def ad_reminder_loop():
         await asyncio.sleep(300)
 
 
+async def premium_reminder_loop():
+    """Premium muddati tugashidan oldin foydalanuvchilarga bir marta eslatma yuboradi."""
+    while True:
+        try:
+            for item in get_expiring_premium_users(PREMIUM_REMIND_SECONDS):
+                user_id = item["user_id"]
+                expires_at = item["expires_at"]
+                tier = item["tier"]
+                hours_left = max(1, (expires_at - int(time.time())) // 3600)
+                try:
+                    await bot.send_message(
+                        user_id,
+                        f"⏳ <b>Premium obunangiz tugashiga ~{hours_left} soat qoldi!</b>\n\n"
+                        f"💎 Tarif: <b>{tier_label(tier)}</b>\n"
+                        f"📅 Tugash vaqti: <b>{fmt_time(expires_at)}</b>\n\n"
+                        "Uzluksiz tomosha qilish uchun obunani uzaytirishingiz mumkin 👇",
+                        parse_mode="HTML",
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                            [InlineKeyboardButton(text="💎 Premiumni uzaytirish", callback_data="buy_premium")]
+                        ])
+                    )
+                except Exception:
+                    pass
+                mark_premium_reminded(user_id, expires_at)
+        except Exception as e:
+            print(f"Premium eslatmasida xato: {e}")
+        await asyncio.sleep(1800)
+
+
 async def main():
     global BOT_USERNAME
     init_db()
@@ -3816,6 +4026,7 @@ async def main():
     BOT_USERNAME = me.username
     print(f"Bot ishga tushdi... @{BOT_USERNAME}")
     asyncio.create_task(ad_reminder_loop())
+    asyncio.create_task(premium_reminder_loop())
     await dp.start_polling(bot)
 
 
