@@ -4243,21 +4243,6 @@ async def _deliver_random(chat_id: int, user_id: int):
     await deliver_content_private(chat_id, item["code"], user_id)
 
 
-@dp.message(F.text == BTN_SEARCH, F.chat.type == "private", default_state)
-async def search_button(message: Message):
-    if not await pass_gate(message.chat.id, message.from_user.id):
-        return
-    await message.answer(
-        "🔍 <b>Kino yoki serial qidirish</b>\n\n"
-        "Shunchaki kino nomini yozib yuboring (masalan: <code>Avatar</code>) yoki kodini kiriting.\n"
-        "Shuningdek, istalgan chatda tezkor qidirish uchun pastdagi tugmadan foydalaning:",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="⚡ Tezkor qidirish (@inline)", switch_inline_query_current_chat="")]
-        ])
-    )
-
-
 @dp.message(F.text == BTN_CATALOG, F.chat.type == "private", default_state)
 async def catalog_button(message: Message):
     if not await pass_gate(message.chat.id, message.from_user.id):
@@ -4409,7 +4394,14 @@ async def inline_search_handler(inline_query: InlineQuery):
     await inline_query.answer(results, cache_time=10, is_personal=False)
 
 
-@dp.message(F.chat.type == "private", default_state, F.text, ~F.text.startswith("/"))
+@dp.message(
+    F.chat.type == "private",
+    default_state,
+    F.text,
+    ~F.text.startswith("/"),
+    ~F.text.in_(ALL_PANEL_BUTTONS),
+    ~F.text.regexp(r"^\d+$"),
+)
 async def text_search_private(message: Message):
     text = message.text.strip()
     if text in ALL_PANEL_BUTTONS:
@@ -4532,6 +4524,11 @@ async def main():
             )
         except Exception as e:
             print(f"Menu button o'rnatilmadi: {e}")
+    else:
+        print(
+            "⚠️ WEBAPP_URL https:// bilan boshlanmagani uchun Telegramda Mini App tugmalari chiqmaydi! "
+            "(.env da WEBAPP_URL=https://... yozing)"
+        )
     webapp_runner = await start_webapp_runner(
         bot=bot,
         bot_username=BOT_USERNAME,
