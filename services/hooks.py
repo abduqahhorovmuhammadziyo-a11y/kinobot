@@ -7,6 +7,7 @@ class RuntimeHooks:
     bot_username: str | None = None
     pass_gate: Callable[[int, int], Awaitable[bool]] | None = None
     check_subscription: Callable[[int], Awaitable[bool]] | None = None
+    get_missing_sponsors: Callable[..., Awaitable[list[dict]]] | None = None
     can_access: Callable[[int, int], bool] | None = None
     can_forward: Callable[[int, int], bool] | None = None
     deliver_content: Callable[[int, str, int], Awaitable[Any]] | None = None

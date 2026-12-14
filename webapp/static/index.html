@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>UZFILM — Kino va O'yin Ilovasi</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-logo">🎬</span>
+        <div>
+          <div class="brand-name">UZFILM</div>
+          <div class="brand-sub" id="user-rank-sub">Yuklanmoqda...</div>
+        </div>
+      </div>
+      <div class="top-pills">
+        <span class="pill pill-token" id="top-tokens">🪙 0</span>
+        <span class="pill pill-vip" id="top-vip">🆓 Oddiy</span>
+      </div>
+    </header>
+
+    <main id="content">
+      <!-- HOMIY OBUNA CHEKLOVI -->
+      <div id="sponsor-gate" class="card vip-hero hidden">
+        <div class="vip-tag">🔔 MAJBURIY OBUNA</div>
+        <div class="card-title">Ilovadan foydalanish uchun homiy kanallarga obuna bo'ling:</div>
+        <div id="sponsor-links" class="options-col" style="margin:10px 0"></div>
+        <button id="sponsor-check-btn" class="btn btn-gold">✅ Obunani tekshirish</button>
+        <div id="sponsor-gate-msg" class="notice hidden"></div>
+      </div>
+
+      <!-- KATALOG -->
+      <section id="tab-catalog" class="tab-panel active">
+        <div class="search-row">
+          <div class="search-box" style="flex:1">
+            <input id="search-input" type="search" placeholder="Kino nomi, kodi (1001) yoki kirillcha qidiring..." autocomplete="off" />
+          </div>
+          <button id="mood-open-btn" class="chip mood-btn" title="Kayfiyatga mos kino">🧠 Kayfiyat</button>
+        </div>
+        <div class="chips" id="catalog-filters">
+          <button class="chip active" data-kind="all" data-sort="latest" data-prem="0">🆕 Yangi</button>
+          <button class="chip" data-kind="movie" data-sort="latest" data-prem="0">🎬 Kinolar</button>
+          <button class="chip" data-kind="series" data-sort="latest" data-prem="0">📺 Seriallar</button>
+          <button class="chip" data-kind="all" data-sort="top" data-prem="0">🔥 Top</button>
+          <button class="chip" data-kind="all" data-sort="rating" data-prem="0">⭐ Reyting</button>
+          <button class="chip" data-kind="all" data-sort="latest" data-prem="1">💎 Premium</button>
+          <select id="genre-select" class="chip genre-select" aria-label="Janr">
+            <option value="all">🎭 Barcha janrlar</option>
+          </select>
+        </div>
+        <div class="grid" id="catalog-grid"></div>
+        <div id="catalog-empty" class="empty hidden">😔 Mos kino yoki serial topilmadi.</div>
+        <button id="load-more-btn" class="btn btn-ghost hidden">Yana yuklash</button>
+      </section>
+
+      <!-- O'YINLAR -->
+      <section id="tab-games" class="tab-panel">
+        <div class="card hero-card">
+          <div class="row-between">
+            <div>
+              <div class="muted">Kinoman unvoni</div>
+              <h2 id="game-rank-title">🍿 Yangi tomoshabin</h2>
+            </div>
+            <div class="xp-badge" id="game-xp-badge">0 XP</div>
+          </div>
+          <div class="xp-bar-wrap"><div class="xp-bar" id="game-xp-bar"></div></div>
+          <div class="row-between small-meta">
+            <span id="game-energy">⚡ Energiya: 5/5</span>
+            <span id="game-boxes">🎁 Quti: 1/1</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">🎁 Sirli Kino Qutisi</div>
+          <p class="muted">3 ta qutidan birini tanlang — tokenlar, XP yoki 1 kunlik Premium yuting!</p>
+          <div class="boxes-row" id="lucky-boxes">
+            <button class="box-btn" data-box="1">🎁<span>1-Quti</span></button>
+            <button class="box-btn" data-box="2">🎁<span>2-Quti</span></button>
+            <button class="box-btn" data-box="3">🎁<span>3-Quti</span></button>
+          </div>
+          <div id="box-result" class="notice hidden"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">🖼 Kadrdan Top</div>
+          <div id="photo-quiz-box">
+            <img id="quiz-photo" class="quiz-photo hidden" alt="Kino kadri" />
+            <p id="quiz-question" class="muted">Yuklanmoqda...</p>
+            <div class="options-col" id="quiz-options" style="margin-top:8px"></div>
+            <div id="quiz-feedback" class="notice hidden"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">🎭 Emojidan Kinoni Top</div>
+          <div id="emoji-box">
+            <div class="emoji-prompt" id="emoji-prompt">🎬</div>
+            <div class="options-col" id="emoji-options"></div>
+            <div id="emoji-feedback" class="notice hidden"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">🔥 Kino Battle (+5 XP)</div>
+          <div id="battle-box"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">🏆 Top Kinomanlar</div>
+          <div id="leaderboard-list" class="list-col"></div>
+        </div>
+      </section>
+
+      <!-- PREMIUM -->
+      <section id="tab-premium" class="tab-panel">
+        <div class="card vip-hero">
+          <div class="vip-tag">💎 YAGONA UZFILM PREMIUM</div>
+          <h2 id="prem-status-title">Barcha imkoniyatlar bitta paketda</h2>
+          <ul class="perks">
+            <li>🎬 Barcha oddiy va eksklyuziv Premium kinolar</li>
+            <li>🎞 <b>1080p Full HD</b> sifatda tomosha</li>
+            <li>📤 Barcha videolarni <b>uzatish (forward) va saqlash</b></li>
+            <li>🎮 Cheksiz o'yinlar, <b>2x token</b> va kuniga 3 ta Sirli Quti</li>
+            <li>🚫 Majburiy homiy kanallar va reklamasiz</li>
+          </ul>
+        </div>
+
+        <div id="plans-list" class="plans-col"></div>
+
+        <div class="card">
+          <div class="card-title">🎟 Promokod bormi?</div>
+          <div class="promo-row">
+            <input id="promo-input" type="text" placeholder="Promokodni kiriting (masalan: VIP7)" />
+            <button id="promo-btn" class="btn btn-gold">Faollashtirish</button>
+          </div>
+          <div id="promo-result" class="notice hidden"></div>
+        </div>
+      </section>
+
+      <!-- KABINET -->
+      <section id="tab-profile" class="tab-panel">
+        <div class="card hero-card">
+          <h2 id="prof-name">Kinoman</h2>
+          <p class="muted" id="prof-meta">ID: —</p>
+          <div class="stats-grid">
+            <div class="stat"><b id="st-watched">0</b><span>Ko'rilgan</span></div>
+            <div class="stat"><b id="st-favs">0</b><span>Sevimli</span></div>
+            <div class="stat"><b id="st-wins">0</b><span>G'alaba</span></div>
+            <div class="stat"><b id="st-tokens">0</b><span>Token</span></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row-between">
+            <div class="card-title">🪪 Kinoman Pasporti</div>
+            <button id="refresh-passport-btn" class="chip">🔄 Yangilash</button>
+          </div>
+          <img id="passport-img" class="passport-img hidden" alt="Kinoman Pasporti" />
+        </div>
+
+        <div class="card">
+          <div class="chips">
+            <button class="chip active" id="btn-list-favs">❤️ Sevimlilar</button>
+            <button class="chip" id="btn-list-hist">📜 Ko'rish tarixi</button>
+          </div>
+          <div id="profile-items-grid" class="grid"></div>
+          <div id="profile-items-empty" class="empty hidden">Hozircha bo'sh.</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- DETAIL MODAL -->
+    <div id="detail-modal" class="modal hidden">
+      <div class="modal-backdrop" id="modal-close-bg"></div>
+      <div class="modal-sheet">
+        <button class="modal-x" id="modal-close-btn">✕</button>
+        <div id="modal-body"></div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <nav class="bottom-nav">
+      <button class="nav-btn active" data-tab="catalog"><span>🎬</span><small>Katalog</small></button>
+      <button class="nav-btn" data-tab="games"><span>🎮</span><small>O'yinlar</small></button>
+      <button class="nav-btn" data-tab="premium"><span>💎</span><small>Premium</small></button>
+      <button class="nav-btn" data-tab="profile"><span>👤</span><small>Kabinet</small></button>
+    </nav>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

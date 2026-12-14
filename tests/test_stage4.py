@@ -105,6 +105,19 @@ class Stage4Tests(unittest.TestCase):
         import handlers.premium
         self.assertEqual(handlers.premium.BTN_PROMO_ADMIN, "🎟 Promokodlar")
 
+    def test_sponsor_join_request_lifecycle(self):
+        sp_id = db.add_sponsor(-100999888, None, "Yopiq Homiy", "https://t.me/+secret", target=1)
+        self.assertIsNotNone(db.find_active_sponsor_by_chat(-100999888))
+        self.assertFalse(db.has_sponsor_join_request(sp_id, 777))
+        db.record_sponsor_join_request(sp_id, 777)
+        self.assertTrue(db.has_sponsor_join_request(sp_id, 777))
+        # Birinchi ko'rishda not_member, ariza bilan kirganda is_member=True bo'lganda maqsadga yetadi
+        self.assertIsNone(db.record_sponsor_seen(sp_id, 777, False))
+        done = db.record_sponsor_seen(sp_id, 777, True)
+        self.assertIsNotNone(done)
+        self.assertTrue(done["finished"])
+        self.assertIsNone(db.find_active_sponsor_by_chat(-100999888))
+
 
 if __name__ == "__main__":
     unittest.main()

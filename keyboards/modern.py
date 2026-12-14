@@ -1,9 +1,9 @@
 """Zamonaviy va ixcham foydalanuvchi klaviaturalari."""
 
 from urllib.parse import quote
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 
-from config import EP_PAGE_SIZE, TOKEN_EMOJI
+from config import EP_PAGE_SIZE, TOKEN_EMOJI, WEBAPP_URL
 from db import (
     is_favorite,
     get_rating_stats,
@@ -40,6 +40,11 @@ def compact_user_reply_panel() -> ReplyKeyboardMarkup:
 
 def dashboard_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
     rows = []
+    if WEBAPP_URL.startswith("https://"):
+        rows.append([InlineKeyboardButton(
+            text="📱 Ilovani ochish (UZFILM App)",
+            web_app=WebAppInfo(url=WEBAPP_URL),
+        )])
     if user_id is not None:
         last = get_last_watched(user_id)
         if last:

@@ -52,6 +52,8 @@ async def _gate_ok(chat_id: int, user_id: int) -> bool:
 @router.message(F.text == BTN_MENU_HOME, F.chat.type == "private", default_state)
 async def home_menu_message(message: Message):
     uid = message.from_user.id
+    if not await _gate_ok(message.chat.id, uid):
+        return
     await message.answer(
         dashboard_text(uid),
         parse_mode="HTML",
@@ -62,6 +64,9 @@ async def home_menu_message(message: Message):
 @router.callback_query(F.data == "home_menu")
 async def home_menu_callback(callback: CallbackQuery):
     uid = callback.from_user.id
+    if not await _gate_ok(callback.message.chat.id, uid):
+        await callback.answer()
+        return
     await edit_or_send(callback, dashboard_text(uid), dashboard_keyboard(uid))
 
 
@@ -94,6 +99,8 @@ def _profile_keyboard() -> InlineKeyboardMarkup:
 @router.message(F.text == BTN_MENU_PROFILE, F.chat.type == "private", default_state)
 async def profile_message(message: Message):
     uid = message.from_user.id
+    if not await _gate_ok(message.chat.id, uid):
+        return
     await message.answer(
         profile_text(uid, message.from_user.full_name),
         parse_mode="HTML",
@@ -104,6 +111,9 @@ async def profile_message(message: Message):
 @router.callback_query(F.data == "profile_open")
 async def profile_callback(callback: CallbackQuery):
     uid = callback.from_user.id
+    if not await _gate_ok(callback.message.chat.id, uid):
+        await callback.answer()
+        return
     await edit_or_send(
         callback,
         profile_text(uid, callback.from_user.full_name),
@@ -114,6 +124,9 @@ async def profile_callback(callback: CallbackQuery):
 # ============ ALOQA VA BUYURTMA MENYUSI ============
 @router.callback_query(F.data == "contact_menu")
 async def contact_menu_callback(callback: CallbackQuery):
+    if not await _gate_ok(callback.message.chat.id, callback.from_user.id):
+        await callback.answer()
+        return
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="⭐ Premium buyurtma", callback_data="w_porder"),

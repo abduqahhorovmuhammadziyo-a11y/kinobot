@@ -10,9 +10,10 @@ from aiogram.filters import CommandStart, Command, CommandObject, StateFilter
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import (
     Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery,
-    ReplyKeyboardMarkup, KeyboardButton, ChatMemberUpdated,
+    ReplyKeyboardMarkup, KeyboardButton, ChatMemberUpdated, ChatJoinRequest,
     LabeledPrice, PreCheckoutQuery, ForceReply, BufferedInputFile,
-    InlineQuery, InlineQueryResultArticle, InputTextMessageContent
+    InlineQuery, InlineQueryResultArticle, InputTextMessageContent,
+    MenuButtonWebApp, WebAppInfo,
 )
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup, default_state
@@ -28,6 +29,7 @@ from config import (
     TASK_MIN_SECONDS, TASK_REWARD_TOKENS, REF_REWARD_TOKENS,
     LIST_PAGE_SIZE, EP_PAGE_SIZE, TMDB_API_KEY,
     TRIAL_DAY_TOKEN_COST, PREMIUM_TOKEN_MULTIPLIER,
+    WEBAPP_URL, WEBAPP_HOST, WEBAPP_PORT, WEBAPP_DEMO_USER_ID,
 )
 from db import (
     init_db,
@@ -52,6 +54,7 @@ from db import (
     record_source, has_unpassed_source, mark_source_passed, get_source_stats, count_users_without_source,
     add_sponsor, get_active_sponsors, get_recent_finished_sponsors, get_sponsor, find_active_sponsor_by_chat,
     deactivate_sponsor, record_sponsor_seen, get_sponsor_stats,
+    record_sponsor_join_request, has_sponsor_join_request,
     get_episode, search_content, get_latest_content, get_random_content,
     is_favorite, toggle_favorite, get_favorites, strip_html,
     increment_views, get_top_content, update_content_field,
@@ -72,6 +75,7 @@ from handlers.modern import router as modern_router
 from handlers.quiz import router as quiz_router, BTN_QUIZ_ADMIN
 from handlers.games import router as games_router, open_duel_for_user, group_kinogame_command
 from handlers.premium import router as premium_router, BTN_PROMO_ADMIN
+from webapp.server import start_webapp_runner
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -435,30 +439,55 @@ async def send_premium_offer(chat_id: int, user_id: int, locked: bool = False, n
 
 
 SPONSOR_OK_CACHE = {}      # {(homiy_id, user_id): vaqt} - a'zo bo'lganlar uchun qisqa kesh
-SPONSOR_CACHE_TTL = 300    # soniya
+SPONSOR_CACHE_TTL = 60     # soniya
+SPONSOR_ERR_NOTIFIED = {}  # {homiy_id: oxirgi_xabar_vaqti}
 
 
-async def check_sponsors(user_id: int) -> bool:
-    """Admin qo'shgan homiy kanal/guruhlarga a'zolikni tekshiradi va «bot orqali obuna bo'lganlar»ni hisoblaydi.
-    Bot u yerda admin bo'lmasa (tekshirib bo'lmasa), hech kimni to'smaymiz."""
-    ok = True
+async def _notify_sponsor_error(sp: dict, err: Exception):
+    now = time.time()
+    if now - SPONSOR_ERR_NOTIFIED.get(sp["id"], 0) < 3600:
+        return
+    SPONSOR_ERR_NOTIFIED[sp["id"]] = now
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                admin_id,
+                f"⚠️ <b>Homiy kanalni tekshirib bo'lmadi:</b> {escape(sp['title'])}\n"
+                f"Bot kanalda <b>admin</b> ekanini tekshiring.\n"
+                f"Xato: <code>{escape(str(err)[:180])}</code>",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+
+async def get_missing_sponsors(user_id: int, bypass_cache: bool = False) -> list[dict]:
+    """Obuna bo'linmagan faol homiy kanallar ro'yxatini qaytaradi.
+    Admin va faol Premium egalari uchun bo'sh ro'yxat qaytaradi."""
+    if is_admin(user_id) or is_premium_active(user_id):
+        return []
+    missing = []
     for sp in get_active_sponsors():
         key = (sp["id"], user_id)
-        if time.time() - SPONSOR_OK_CACHE.get(key, 0) < SPONSOR_CACHE_TTL:
+        if not bypass_cache and time.time() - SPONSOR_OK_CACHE.get(key, 0) < SPONSOR_CACHE_TTL:
             continue
         try:
             m = await bot.get_chat_member(sp["chat_id"], user_id)
         except Exception as e:
             print(f"Homiy kanalni tekshirib bo'lmadi ({sp['title']}): {e}")
+            await _notify_sponsor_error(sp, e)
             continue
         is_member = m.status in ("creator", "administrator", "member") or (
             m.status == "restricted" and getattr(m, "is_member", True)
         )
+        if not is_member and has_sponsor_join_request(sp["id"], user_id):
+            is_member = True
         event = record_sponsor_seen(sp["id"], user_id, is_member)
         if is_member:
             SPONSOR_OK_CACHE[key] = time.time()
         else:
-            ok = False
+            SPONSOR_OK_CACHE.pop(key, None)
+            missing.append(sp)
         if event and event["finished"]:
             for admin_id in ADMIN_IDS:
                 try:
@@ -470,14 +499,19 @@ async def check_sponsors(user_id: int) -> bool:
                     )
                 except Exception:
                     pass
-    return ok
+    return missing
 
 
-async def check_channels(user_id: int) -> bool:
+async def check_sponsors(user_id: int, bypass_cache: bool = False) -> bool:
+    """Admin qo'shgan homiy kanal/guruhlarga a'zolikni tekshiradi."""
+    return len(await get_missing_sponsors(user_id, bypass_cache=bypass_cache)) == 0
+
+
+async def check_channels(user_id: int, bypass_cache: bool = False) -> bool:
     """Majburiy homiy kanallarga a'zolik (admin va premium egalari tekshirilmaydi)."""
     if is_admin(user_id) or is_premium_active(user_id):
         return True
-    return await check_sponsors(user_id)
+    return await check_sponsors(user_id, bypass_cache=bypass_cache)
 
 
 def check_ad(user_id: int) -> bool:
@@ -492,9 +526,10 @@ async def check_subscription(user_id: int) -> bool:
     return await check_channels(user_id) and check_ad(user_id)
 
 
-def subscription_keyboard() -> InlineKeyboardMarkup:
+def subscription_keyboard(sponsors: list[dict] | None = None) -> InlineKeyboardMarkup:
     rows = []
-    for sp in get_active_sponsors():
+    target_list = sponsors if sponsors is not None else get_active_sponsors()
+    for sp in target_list:
         rows.append([InlineKeyboardButton(text=f"📢 {sp['title']}"[:50], url=sp["url"])])
     rows.append([InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")])
     rows.append([InlineKeyboardButton(text="🎁 Tekin premium olish", callback_data="w_free")])
@@ -549,11 +584,12 @@ async def on_gate_passed(user_id: int):
         pass
 
 
-async def pass_gate(chat_id: int, user_id: int) -> bool:
+async def pass_gate(chat_id: int, user_id: int, bypass_cache: bool = False) -> bool:
     """1-bosqich: kanallar. 2-bosqich: majburiy reklama (alohida xabar bilan).
     O'tmagan bo'lsa, tegishli xabarni yuboradi va False qaytaradi."""
-    if not await check_channels(user_id):
-        await bot.send_message(chat_id, SUB_REQUIRED_TEXT, reply_markup=subscription_keyboard(),
+    missing = await get_missing_sponsors(user_id, bypass_cache=bypass_cache)
+    if missing:
+        await bot.send_message(chat_id, SUB_REQUIRED_TEXT, reply_markup=subscription_keyboard(missing),
                                parse_mode="HTML")
         return False
     if not check_ad(user_id):
@@ -561,6 +597,16 @@ async def pass_gate(chat_id: int, user_id: int) -> bool:
         return False
     await on_gate_passed(user_id)
     return True
+
+
+@dp.chat_join_request()
+async def track_sponsor_join_request(event: ChatJoinRequest):
+    """Yopiq homiy kanallarga yuborilgan kirish so'rovlarini qayd qiladi."""
+    sp = find_active_sponsor_by_chat(event.chat.id)
+    if not sp:
+        return
+    record_sponsor_join_request(sp["id"], event.from_user.id)
+    SPONSOR_OK_CACHE[(sp["id"], event.from_user.id)] = time.time()
 
 
 def admin_reply_panel() -> ReplyKeyboardMarkup:
@@ -697,6 +743,10 @@ async def start_deep_link(message: Message, command: CommandObject):
         duel_code = args[5:].strip()
         await open_duel_for_user(message, message.from_user.id, duel_code)
         return
+    if args == "premium":
+        add_user(message.from_user.id)
+        await send_premium_offer(message.chat.id, message.from_user.id)
+        return
     add_user(message.from_user.id)
     if not await pass_gate(message.chat.id, message.from_user.id):
         return
@@ -723,24 +773,39 @@ async def start_handler(message: Message):
             parse_mode="HTML",
             reply_markup=compact_user_reply_panel(),
         )
+    if not await pass_gate(message.chat.id, user.id):
+        return
     await message.answer(
         dashboard_text(user.id),
         parse_mode="HTML",
         reply_markup=dashboard_keyboard(user.id),
     )
-    await pass_gate(message.chat.id, user.id)
 
 
 @dp.callback_query(F.data == "check_sub")
 async def check_sub_callback(callback: CallbackQuery):
     user_id = callback.from_user.id
-    if not await check_channels(user_id):
-        await callback.answer("❌ Siz hali barcha kanallarga obuna bo'lmagansiz!", show_alert=True)
+    missing = await get_missing_sponsors(user_id, bypass_cache=True)
+    if missing:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=subscription_keyboard(missing))
+        except Exception:
+            pass
+        names = ", ".join(sp["title"] for sp in missing[:3])
+        await callback.answer(
+            f"❌ Siz hali obuna bo'lmadingiz: {names}"[:195],
+            show_alert=True,
+        )
         return
     if check_ad(user_id):
         await on_gate_passed(user_id)
         await callback.message.edit_text(
             "✅ Rahmat! Endi botdan to'liq foydalanishingiz mumkin.\n\n🔢 Kod yuboring (masalan: 1001)."
+        )
+        await callback.message.answer(
+            dashboard_text(user_id),
+            parse_mode="HTML",
+            reply_markup=dashboard_keyboard(user_id),
         )
         await callback.answer()
         return
@@ -796,6 +861,11 @@ async def ad_confirm(callback: CallbackQuery):
     await callback.message.edit_text(
         "✅ Katta rahmat! Qo'llab-quvvatlaganingiz uchun minnatdormiz 💙\n\n"
         "🔢 Endi kino yoki serial kodini yuboring (masalan: 1001)."
+    )
+    await callback.message.answer(
+        dashboard_text(callback.from_user.id),
+        parse_mode="HTML",
+        reply_markup=dashboard_keyboard(callback.from_user.id),
     )
     await callback.answer()
 
@@ -4433,6 +4503,7 @@ async def premium_reminder_loop():
 def _register_runtime_hooks():
     hooks.pass_gate = pass_gate
     hooks.check_subscription = check_subscription
+    hooks.get_missing_sponsors = get_missing_sponsors
     hooks.can_access = can_access
     hooks.can_forward = can_forward
     hooks.deliver_content = deliver_content_private
@@ -4454,9 +4525,26 @@ async def main():
     BOT_USERNAME = me.username
     hooks.bot_username = BOT_USERNAME
     print(f"Bot ishga tushdi... @{BOT_USERNAME}")
+    if WEBAPP_URL.startswith("https://"):
+        try:
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(text="📱 Ilova", web_app=WebAppInfo(url=WEBAPP_URL))
+            )
+        except Exception as e:
+            print(f"Menu button o'rnatilmadi: {e}")
+    webapp_runner = await start_webapp_runner(
+        bot=bot,
+        bot_username=BOT_USERNAME,
+        host=WEBAPP_HOST,
+        port=WEBAPP_PORT,
+        demo_user_id=WEBAPP_DEMO_USER_ID,
+    )
     asyncio.create_task(ad_reminder_loop())
     asyncio.create_task(premium_reminder_loop())
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await webapp_runner.cleanup()
 
 
 if __name__ == "__main__":

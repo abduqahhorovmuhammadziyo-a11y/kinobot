@@ -80,3 +80,9 @@ XP_PER_DUEL_WIN = 40
 XP_PER_BOX = 10
 XP_PER_WATCH = 5
 TRIAL_DAY_TOKEN_COST = 2
+
+# ============ TELEGRAM MINI APP (WEBAPP) ============
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
+WEBAPP_HOST = os.getenv("WEBAPP_HOST", "0.0.0.0")
+WEBAPP_PORT = int(os.getenv("WEBAPP_PORT", "8080"))
+WEBAPP_DEMO_USER_ID = int(os.getenv("WEBAPP_DEMO_USER_ID", "0") or 0)

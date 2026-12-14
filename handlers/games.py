@@ -140,12 +140,17 @@ def _hub_text_and_kb(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
 
 @router.message(Command("games"), F.chat.type == "private")
 async def games_command(message: Message):
+    if not await _gate_ok(message.chat.id, message.from_user.id):
+        return
     text, kb = _hub_text_and_kb(message.from_user.id)
     await message.answer(text, parse_mode="HTML", reply_markup=kb)
 
 
 @router.callback_query(F.data == "game_hub")
 async def game_hub_callback(callback: CallbackQuery):
+    if not await _gate_ok(callback.message.chat.id, callback.from_user.id):
+        await callback.answer()
+        return
     text, kb = _hub_text_and_kb(callback.from_user.id)
     await edit_or_send(callback, text, kb)
 

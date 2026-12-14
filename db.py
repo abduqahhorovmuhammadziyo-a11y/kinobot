@@ -207,6 +207,14 @@ def init_db():
             PRIMARY KEY (sponsor_id, user_id)
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS sponsor_join_requests (
+            sponsor_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            requested_at INTEGER NOT NULL,
+            PRIMARY KEY (sponsor_id, user_id)
+        )
+    """)
     # Premium darajalari (migratsiya)
     cur.execute("PRAGMA table_info(premium_users)")
     if "tier" not in [row[1] for row in cur.fetchall()]:
@@ -1422,6 +1430,30 @@ def record_sponsor_seen(sponsor_id: int, user_id: int, is_member: bool):
         return {"joined_total": total, "target": target, "finished": finished}
     conn.close()
     return None
+
+
+def record_sponsor_join_request(sponsor_id: int, user_id: int):
+    """Yopiq homiy kanalga kirish so'rovi (join request) yuborilganini saqlaydi."""
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT OR REPLACE INTO sponsor_join_requests (sponsor_id, user_id, requested_at) VALUES (?, ?, ?)",
+        (sponsor_id, user_id, int(time.time())),
+    )
+    conn.commit()
+    conn.close()
+
+
+def has_sponsor_join_request(sponsor_id: int, user_id: int) -> bool:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT 1 FROM sponsor_join_requests WHERE sponsor_id = ? AND user_id = ?",
+        (sponsor_id, user_id),
+    )
+    found = cur.fetchone() is not None
+    conn.close()
+    return found
 
 
 def get_sponsor_stats(sponsor_id: int) -> dict:
