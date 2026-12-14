@@ -82,7 +82,21 @@ XP_PER_WATCH = 5
 TRIAL_DAY_TOKEN_COST = 2
 
 # ============ TELEGRAM MINI APP (WEBAPP) ============
-WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
+def _resolve_webapp_url() -> str:
+    explicit = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if render_url:
+        return render_url
+    for env_key in ("RAILWAY_PUBLIC_DOMAIN", "KOYEB_PUBLIC_DOMAIN"):
+        domain = os.getenv(env_key, "").strip().strip("/")
+        if domain:
+            return domain if domain.startswith("https://") else f"https://{domain}"
+    return ""
+
+
+WEBAPP_URL = _resolve_webapp_url()
 WEBAPP_HOST = os.getenv("WEBAPP_HOST", "0.0.0.0")
-WEBAPP_PORT = int(os.getenv("WEBAPP_PORT", "8080"))
+WEBAPP_PORT = int(os.getenv("WEBAPP_PORT") or os.getenv("PORT") or "8080")
 WEBAPP_DEMO_USER_ID = int(os.getenv("WEBAPP_DEMO_USER_ID", "0") or 0)
