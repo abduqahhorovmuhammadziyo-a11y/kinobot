@@ -33,21 +33,22 @@ ADMIN_IDS = _int_list(os.getenv("ADMIN_IDS", ""), [8468558516])
 # ============ PREMIUM SOZLAMALARI ============
 PREMIUM_DAYS = 30
 PREMIUM_REMIND_SECONDS = 48 * 3600
+PREMIUM_PLANS = {
+    7: {"days": 7, "name": "7 kunlik", "emoji": "⚡", "price": 5000, "stars": 35, "tokens": 5},
+    15: {"days": 15, "name": "15 kunlik", "emoji": "🔥", "price": 9000, "stars": 60, "tokens": 9},
+    30: {"days": 30, "name": "30 kunlik", "emoji": "💎", "price": 15000, "stars": 100, "tokens": 15},
+}
 PREMIUM_TIERS = {
-    1: {"name": "Standart", "emoji": "🥉", "price": 9000, "features": [
-        "Standart premium kinolarni ko'rish",
-        "Videoni uzata olmaysiz (himoyalangan)",
-    ]},
-    2: {"name": "VIP", "emoji": "🥈", "price": 15000, "features": [
-        "Standart va VIP premium kinolarni ko'rish",
-        "Oddiy kinolarni uzata olish",
-    ]},
-    3: {"name": "Ultra", "emoji": "👑", "price": 29000, "features": [
-        "Standart va VIP premium kinolarni ko'rish",
-        "Barcha kinolarni uzata olish",
+    1: {"name": "Premium", "emoji": "💎", "price": 15000, "features": [
+        "Barcha oddiy va premium kinolarni ko'rish",
+        "1080p (Full HD) sifatda ko'rish",
+        "Barcha kinolarni uzatish (forward) va saqlash",
+        "Majburiy obuna va reklamasiz foydalanish",
+        "Cheksiz Kino-O'yinlar, 2x token va kuniga 3 ta Sirli Quti",
+        "Ustuvor VIP kino buyurtma",
     ]},
 }
-CONTENT_LEVEL_NAMES = {0: "🆓 Oddiy", 1: "🥉 Standart premium", 2: "🥈 VIP premium"}
+CONTENT_LEVEL_NAMES = {0: "🆓 Oddiy", 1: "💎 Premium"}
 CARD_NUMBER = os.getenv("CARD_NUMBER", "5614 6818 5824 2039")
 CARD_OWNER = os.getenv("CARD_OWNER", "")
 PAYSUPPORT_MARKER = "🆘 To'lov bo'yicha murojaat"
@@ -66,3 +67,16 @@ REF_REWARD_TOKENS = 1
 LIST_PAGE_SIZE = 8
 EP_PAGE_SIZE = 15
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
+
+# ============ O'YINLAR MARKAZI VA GAMIFIKATSIYA ============
+FREE_DAILY_QUIZ_LIMIT = 5
+FREE_DAILY_BOX_LIMIT = 1
+PREMIUM_BOX_LIMITS = {1: 3, 2: 3, 3: 3}
+PREMIUM_TOKEN_MULTIPLIER = 2
+DUEL_QUESTIONS_COUNT = 5
+DUEL_WIN_TOKENS = 3
+XP_PER_CORRECT = 15
+XP_PER_DUEL_WIN = 40
+XP_PER_BOX = 10
+XP_PER_WATCH = 5
+TRIAL_DAY_TOKEN_COST = 2

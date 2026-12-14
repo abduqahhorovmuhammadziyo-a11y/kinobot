@@ -7,7 +7,14 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup, default_state
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 
-from config import ADMIN_IDS, TOKEN_EMOJI, TOKEN_NAME
+from config import (
+    ADMIN_IDS,
+    TOKEN_EMOJI,
+    TOKEN_NAME,
+    FREE_DAILY_QUIZ_LIMIT,
+    PREMIUM_TOKEN_MULTIPLIER,
+    XP_PER_CORRECT,
+)
 from db import (
     add_quiz_question,
     count_active_quizzes,
@@ -19,7 +26,12 @@ from db import (
     get_series,
     save_review,
     get_reviews,
+    get_premium_tier,
+    get_daily_usage,
+    consume_daily_limit,
+    add_xp,
 )
+from handlers.games import _limit_reached_markup, _limit_reached_text
 from services.ui import edit_or_send
 
 router = Router(name="quiz")
@@ -47,12 +59,19 @@ def _quiz_options_keyboard(qid: int, options: list[str]) -> InlineKeyboardMarkup
     ]
     rows.append([
         InlineKeyboardButton(text="🏆 Reyting", callback_data="quiz_top"),
-        InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu"),
+        InlineKeyboardButton(text="🎮 O'yinlar markazi", callback_data="game_hub"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def _send_quiz_screen(target, user_id: int):
+    tier = get_premium_tier(user_id)
+    if tier == 0:
+        used = get_daily_usage(user_id, "quiz")
+        if used >= FREE_DAILY_QUIZ_LIMIT:
+            await edit_or_send(target, _limit_reached_text(used), _limit_reached_markup())
+            return
+
     st = get_user_quiz_stats(user_id)
     q = get_next_quiz_for_user(user_id)
     if not q:
@@ -61,18 +80,20 @@ async def _send_quiz_screen(target, user_id: int):
             "👏 Ajoyib! Siz hozircha barcha mavjud savollarga javob berdingiz.\n\n"
             f"🔥 Joriy streak: <b>{st['streak']}</b> kun (eng yaxshisi: {st['best_streak']})\n"
             f"✅ To'g'ri javoblar: <b>{st['total_correct']} / {st['total_played']}</b>\n\n"
-            "Yangi kadr va savollar tez orada qo'shiladi!"
+            "Yangi kadr va savollar tez orada qo'shiladi! Boshqa o'yinlarni sinab ko'ring 👇"
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🏆 Top-10 Kinomanlar", callback_data="quiz_top")],
-            [InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu")],
+            [InlineKeyboardButton(text="🎭 Emojidan Top", callback_data="emoji_play")],
+            [InlineKeyboardButton(text="⚔️ 1v1 Duel", callback_data="duel_menu")],
+            [InlineKeyboardButton(text="🎮 O'yinlar markazi", callback_data="game_hub")],
         ])
         await edit_or_send(target, text, kb)
         return
 
+    reward = QUIZ_REWARD_TOKENS * (PREMIUM_TOKEN_MULTIPLIER if tier > 0 else 1)
     header = (
         f"🎮 <b>Kadrdan / Iqtibosdan Kinoni Top!</b>\n"
-        f"🔥 Streak: <b>{st['streak']}</b> kun • To'g'ri javob: <b>+{QUIZ_REWARD_TOKENS} {TOKEN_EMOJI}</b>\n\n"
+        f"🔥 Streak: <b>{st['streak']}</b> kun • To'g'ri javob: <b>+{reward} {TOKEN_EMOJI}</b> • <b>+{XP_PER_CORRECT} XP</b>\n\n"
         f"{q['question_text']}"
     )
     kb = _quiz_options_keyboard(q["id"], q["options"])
@@ -102,17 +123,32 @@ async def quiz_play_callback(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("quiz_ans:"))
 async def quiz_answer_callback(callback: CallbackQuery):
+    uid = callback.from_user.id
     _, qid_str, idx_str = callback.data.split(":", 2)
+    tier = get_premium_tier(uid)
+    if tier == 0:
+        allowed, used = consume_daily_limit(uid, "quiz", FREE_DAILY_QUIZ_LIMIT)
+        if not allowed:
+            await edit_or_send(callback, _limit_reached_text(used), _limit_reached_markup())
+            return
+
+    reward = QUIZ_REWARD_TOKENS * (PREMIUM_TOKEN_MULTIPLIER if tier > 0 else 1)
     res = submit_quiz_answer(
-        callback.from_user.id, int(qid_str), int(idx_str),
-        reward_tokens=QUIZ_REWARD_TOKENS, streak_bonus=STREAK_BONUS_TOKENS,
+        uid, int(qid_str), int(idx_str),
+        reward_tokens=reward, streak_bonus=STREAK_BONUS_TOKENS,
     )
     if res is None:
         await callback.answer("ℹ️ Siz bu savolga allaqachon javob bergansiz.", show_alert=True)
         return
 
+    xp_gain = XP_PER_CORRECT if res["is_correct"] else 3
+    add_xp(uid, xp_gain, win_delta=1 if res["is_correct"] else 0)
+
     if res["is_correct"]:
-        verdict = f"✅ <b>To'g'ri javob!</b>\n{TOKEN_EMOJI} Sizga <b>+{res['tokens_earned']} {TOKEN_NAME}</b> berildi!"
+        verdict = (
+            f"✅ <b>To'g'ri javob!</b>\n"
+            f"{TOKEN_EMOJI} <b>+{res['tokens_earned']} {TOKEN_NAME}</b> va ⚡ <b>+{xp_gain} XP</b> berildi!"
+        )
         if res["bonus_earned"]:
             verdict += f"\n🎉 <b>{res['streak']}-kunlik streak bonusi: +{res['bonus_earned']} {TOKEN_EMOJI}!</b>"
     else:
@@ -130,7 +166,10 @@ async def quiz_answer_callback(callback: CallbackQuery):
         InlineKeyboardButton(text="➡️ Keyingi savol", callback_data="quiz_play"),
         InlineKeyboardButton(text="🏆 Reyting", callback_data="quiz_top"),
     ])
-    rows.append([InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu")])
+    rows.append([
+        InlineKeyboardButton(text="🎮 O'yinlar markazi", callback_data="game_hub"),
+        InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu"),
+    ])
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
 
     await callback.answer("🎉 To'g'ri!" if res["is_correct"] else "❌ Noto'g'ri")
@@ -220,9 +259,14 @@ async def review_add_save(message: Message, state: FSMContext):
         return
     data = await state.get_data()
     await state.clear()
+    already = any(r["user_id"] == message.from_user.id for r in get_reviews(data["rev_kind"], data["rev_code"], limit=100))
     ok = save_review(message.from_user.id, data["rev_kind"], data["rev_code"], message.text)
     if ok:
-        await message.answer("✅ Sharhingiz saqlandi! Rahmat 💬")
+        if not already:
+            add_xp(message.from_user.id, 10)
+            await message.answer("✅ Sharhingiz saqlandi! ⚡ +10 XP qo'shildi. Rahmat 💬")
+        else:
+            await message.answer("✅ Sharhingiz yangilandi! Rahmat 💬")
     else:
         await message.answer("⚠️ Sharh bo'sh bo'lmasligi kerak.")
 

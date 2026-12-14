@@ -6,7 +6,7 @@ from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import default_state
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile
 
 from config import CHANNEL_1, CHANNEL_2, LIST_PAGE_SIZE, TOKEN_EMOJI
 from db import (
@@ -19,6 +19,8 @@ from db import (
     get_mood_recommendations,
     set_rating,
     toggle_content_subscription,
+    add_xp,
+    toggle_episode_reaction,
 )
 from keyboards.modern import (
     BTN_MENU_HOME,
@@ -35,6 +37,7 @@ from keyboards.modern import (
 )
 from services.hooks import hooks
 from services.metadata import GENRE_CHOICES, YEAR_CHOICES, LANG_CHOICES
+from services.passport import generate_passport_png
 from services.ui import dashboard_text, profile_text, edit_or_send
 
 router = Router(name="modern")
@@ -74,7 +77,14 @@ def _profile_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🎁 Tekin token", callback_data="w_free"),
         ],
         [
+            InlineKeyboardButton(text="🎟 Promokod", callback_data="promo_enter"),
+            InlineKeyboardButton(text="🎁 Do'stga sovg'a", callback_data="gift_menu"),
+        ],
+        [
+            InlineKeyboardButton(text="🪪 Kinoman Pasporti", callback_data="passport_send"),
             InlineKeyboardButton(text="💎 Premium olish", callback_data="buy_premium"),
+        ],
+        [
             InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu"),
         ],
     ])
@@ -394,14 +404,68 @@ async def rate_back_callback(callback: CallbackQuery):
 @router.callback_query(F.data.startswith("rate:"))
 async def rate_save_callback(callback: CallbackQuery):
     _, kind, code, score_str = callback.data.split(":", 3)
-    st = set_rating(callback.from_user.id, kind, code, int(score_str))
-    kb = _card_keyboard_for(kind, code, callback.from_user.id)
+    uid = callback.from_user.id
+    st = set_rating(uid, kind, code, int(score_str))
+    xp_note = ""
+    if st.get("is_new"):
+        add_xp(uid, 5)
+        xp_note = " (+5 XP!)"
+    kb = _card_keyboard_for(kind, code, uid)
     if kb:
         try:
             await callback.message.edit_reply_markup(reply_markup=kb)
         except Exception:
             pass
-    await callback.answer(f"⭐ Bahoyingiz saqlandi! O'rtacha: {st['avg']:.1f}/5 ({st['count']} ovoz)")
+    await callback.answer(f"⭐ Bahoyingiz saqlandi! O'rtacha: {st['avg']:.1f}/5 ({st['count']} ovoz){xp_note}")
+
+
+@router.callback_query(F.data.startswith("ep_react:"))
+async def episode_react_callback(callback: CallbackQuery):
+    _, code, s_str, e_str, val_str = callback.data.split(":", 4)
+    uid = callback.from_user.id
+    s_num, e_num, val = int(s_str), int(e_str), int(val_str)
+    res = toggle_episode_reaction(uid, code, s_num, e_num, val)
+    try:
+        await callback.message.edit_reply_markup(
+            reply_markup=episode_player_keyboard(code, s_num, e_num, user_id=uid)
+        )
+    except Exception:
+        pass
+    if res["user_reaction"] == 1:
+        await callback.answer("👍 Qism yoqdi!")
+    elif res["user_reaction"] == -1:
+        await callback.answer("👎 Reaksiya saqlandi")
+    else:
+        await callback.answer("Reaksiya olib tashlandi")
+
+
+@router.message(Command("passport"), F.chat.type == "private")
+async def passport_command(message: Message):
+    png = generate_passport_png(message.from_user.id, message.from_user.full_name)
+    await message.answer_photo(
+        BufferedInputFile(png, filename="kinoman_passport.png"),
+        caption="🪪 <b>Sizning Kinoman Pasportingiz!</b>\nDo'stlaringiz bilan ulashing va unvoningizni oshiring 🎬",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🎮 O'yinlar markazi", callback_data="game_hub")],
+            [InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu")],
+        ]),
+    )
+
+
+@router.callback_query(F.data == "passport_send")
+async def passport_callback(callback: CallbackQuery):
+    await callback.answer("🪪 Pasport tayyorlanmoqda...")
+    png = generate_passport_png(callback.from_user.id, callback.from_user.full_name)
+    await callback.message.answer_photo(
+        BufferedInputFile(png, filename="kinoman_passport.png"),
+        caption="🪪 <b>Sizning Kinoman Pasportingiz!</b>\nDo'stlaringiz bilan ulashing va unvoningizni oshiring 🎬",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🎮 O'yinlar markazi", callback_data="game_hub")],
+            [InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu")],
+        ]),
+    )
 
 
 @router.callback_query(F.data.startswith("sub_ep:"))

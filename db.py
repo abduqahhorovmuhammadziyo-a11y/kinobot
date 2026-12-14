@@ -2,12 +2,15 @@ import sqlite3
 import os
 import re
 import time
+from difflib import SequenceMatcher
 from html import unescape
 
 from config import DB_NAME as _DEFAULT_DB_NAME
-from services.metadata import extract_title, parse_info_metadata, strip_html
+from services.metadata import extract_title, normalize_search_text, parse_info_metadata, strip_html
 from database import engagement as _eng
 from database import quiz as _quiz
+from database import games as _games
+from database import premium as _prem
 
 DB_NAME = _DEFAULT_DB_NAME
 
@@ -209,20 +212,22 @@ def init_db():
     if "tier" not in [row[1] for row in cur.fetchall()]:
         cur.execute("ALTER TABLE premium_users ADD COLUMN tier INTEGER NOT NULL DEFAULT 1")
     cur.execute("PRAGMA table_info(payment_requests)")
-    if "tier" not in [row[1] for row in cur.fetchall()]:
+    pr_cols = [row[1] for row in cur.fetchall()]
+    if "tier" not in pr_cols:
         cur.execute("ALTER TABLE payment_requests ADD COLUMN tier INTEGER NOT NULL DEFAULT 1")
+    if "days" not in pr_cols:
+        cur.execute("ALTER TABLE payment_requests ADD COLUMN days INTEGER NOT NULL DEFAULT 30")
     for table in ("movies", "series"):
         cur.execute(f"PRAGMA table_info({table})")
         if "premium_level" not in [row[1] for row in cur.fetchall()]:
             cur.execute(f"ALTER TABLE {table} ADD COLUMN premium_level INTEGER NOT NULL DEFAULT 0")
-            # eski premium kontent -> 1-daraja (Standart): barcha pullik tariflar ko'ra oladi
             cur.execute(f"UPDATE {table} SET premium_level = 1 WHERE is_premium = 1")
     cur.execute("PRAGMA table_info(movies)")
     if "hd_video_file_id" not in [row[1] for row in cur.fetchall()]:
         cur.execute("ALTER TABLE movies ADD COLUMN hd_video_file_id TEXT")
-    # kontent turlari: oddiy (0), Standart premium (1), VIP premium (2)
+    # Yagona Premium modeli: kontent oddiy (0) yoki Premium (1)
     for table in ("movies", "series"):
-        cur.execute(f"UPDATE {table} SET premium_level = 2 WHERE premium_level > 2")
+        cur.execute(f"UPDATE {table} SET premium_level = 1 WHERE premium_level > 1")
     cur.execute("PRAGMA table_info(ad_gate)")
     if "enabled" not in [row[1] for row in cur.fetchall()]:
         cur.execute("ALTER TABLE ad_gate ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
@@ -340,7 +345,20 @@ def init_db():
             total_played INTEGER NOT NULL DEFAULT 0
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS episode_reactions (
+            user_id INTEGER NOT NULL,
+            series_code TEXT NOT NULL,
+            season_number INTEGER NOT NULL,
+            episode_number INTEGER NOT NULL,
+            reaction INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, series_code, season_number, episode_number)
+        )
+    """)
     _quiz.seed_starter_quizzes(cur)
+    _games.init_games_tables(cur)
+    _prem.init_premium_tables(cur)
     conn.commit()
     try:
         cur.execute("PRAGMA journal_mode=WAL")
@@ -746,11 +764,11 @@ def get_payments_summary():
 
 
 def set_content_level(kind: str, code: str, level: int) -> bool:
-    """Kino ('movie') yoki serialning ('series') darajasini o'rnatadi: 0 - oddiy, 1 - Standart premium, 2 - VIP premium."""
+    """Kino ('movie') yoki serialning ('series') darajasini o'rnatadi: 0 - oddiy, 1 - Premium."""
     table = {"movie": "movies", "series": "series"}.get(kind)
     if table is None:
         raise ValueError("kind 'movie' yoki 'series' bo'lishi kerak")
-    level = max(0, min(int(level), 2))
+    level = max(0, min(int(level), 1))
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute(
@@ -875,12 +893,12 @@ def count_ad_passed(version: int) -> int:
 
 
 # ============ KARTA ORQALI TO'LOV CHEKLARI ============
-def create_payment_request(user_id: int, file_id: str, tier: int = 1) -> int:
+def create_payment_request(user_id: int, file_id: str, tier: int = 1, days: int = 30) -> int:
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO payment_requests (user_id, file_id, status, created_at, tier) VALUES (?, ?, 'pending', ?, ?)",
-        (user_id, file_id, int(time.time()), tier)
+        "INSERT INTO payment_requests (user_id, file_id, status, created_at, tier, days) VALUES (?, ?, 'pending', ?, ?, ?)",
+        (user_id, file_id, int(time.time()), tier, int(days))
     )
     req_id = cur.lastrowid
     conn.commit()
@@ -913,9 +931,9 @@ def count_approved_requests() -> int:
     return count
 
 
-def approve_payment_request(req_id: int, days: int):
-    """Chekni tasdiqlab, chekdagi tarifni BITTA tranzaksiyada beradi.
-    {'user_id', 'expires_at', 'tier'} qaytaradi; chek topilmasa yoki allaqachon ko'rib chiqilgan bo'lsa None."""
+def approve_payment_request(req_id: int, default_days: int = 30):
+    """Chekni tasdiqlab, chekdagi muddatga Premiumni BITTA tranzaksiyada beradi.
+    {'user_id', 'expires_at', 'tier', 'days'} qaytaradi; chek topilmasa yoki allaqachon ko'rib chiqilgan bo'lsa None."""
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     now = int(time.time())
@@ -926,12 +944,13 @@ def approve_payment_request(req_id: int, days: int):
     if cur.rowcount == 0:
         conn.close()
         return None
-    cur.execute("SELECT user_id, tier FROM payment_requests WHERE id = ?", (req_id,))
-    user_id, tier = cur.fetchone()
+    cur.execute("SELECT user_id, tier, COALESCE(days, ?) FROM payment_requests WHERE id = ?", (default_days, req_id))
+    user_id, tier, days = cur.fetchone()
+    days = int(days or default_days)
     new_expiry, new_tier = _apply_premium(cur, user_id, days, tier, now)
     conn.commit()
     conn.close()
-    return {"user_id": user_id, "expires_at": new_expiry, "tier": new_tier}
+    return {"user_id": user_id, "expires_at": new_expiry, "tier": new_tier, "days": days}
 
 
 def reject_payment_request(req_id: int, status: str = "rejected"):
@@ -1433,8 +1452,10 @@ def _content_row_to_dict(kind: str, code: str, info: str, premium_level: int, po
 
 
 def search_content(query: str, limit: int = 30) -> list:
-    """Kino va seriallarni nomi/tavsifi yoki kodi bo'yicha qidiradi."""
-    q = (query or "").strip().casefold()
+    """Kino va seriallarni nomi/tavsifi yoki kodi bo'yicha qidiradi (lotin/kirill va xatoga chidamli)."""
+    q_raw = (query or "").strip()
+    q = q_raw.casefold()
+    q_norm = normalize_search_text(q_raw)
     if not q:
         return []
     conn = sqlite3.connect(DB_NAME)
@@ -1447,17 +1468,31 @@ def search_content(query: str, limit: int = 30) -> list:
 
     title_matches = []
     body_matches = []
+    fuzzy_candidates = []
     for kind, code, info, level, poster_id, rowid in rows:
         item = _content_row_to_dict(kind, code, info, level, poster_id)
         title_cf = item["title"].casefold()
-        if q == code.casefold() or q in title_cf:
+        title_norm = normalize_search_text(item["title"])
+        info_norm = normalize_search_text(strip_html(info))
+
+        if q == code.casefold() or q in title_cf or (q_norm and q_norm in title_norm):
             title_matches.append((rowid, item))
-        elif q in strip_html(info).casefold():
+        elif q in strip_html(info).casefold() or (q_norm and q_norm in info_norm):
             body_matches.append((rowid, item))
+        elif len(q_norm) >= 3 and title_norm:
+            ratio = SequenceMatcher(None, q_norm, title_norm).ratio()
+            # Qisqa so'zli qidiruv uchun so'zma-so'z ham tekshiramiz
+            best_word = max((SequenceMatcher(None, q_norm, w).ratio() for w in title_norm.split()), default=0.0)
+            score = max(ratio, best_word)
+            if score >= 0.65:
+                fuzzy_candidates.append((score, rowid, item))
 
     title_matches.sort(key=lambda pair: pair[0], reverse=True)
     body_matches.sort(key=lambda pair: pair[0], reverse=True)
     combined = [item for _, item in title_matches] + [item for _, item in body_matches]
+    if not combined and fuzzy_candidates:
+        fuzzy_candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        combined = [x[2] for x in fuzzy_candidates]
     return combined[:limit]
 
 
@@ -1738,3 +1773,144 @@ def get_reviews(kind: str, code: str, limit: int = 10) -> list[dict]:
 
 def count_reviews(kind: str, code: str) -> int:
     return _quiz.count_reviews(connect, kind, code)
+
+
+# ============ 3-BOSQICH: O'YINLAR MARKAZI, XP VA DUELLAR ============
+def get_rank_info(xp: int) -> dict:
+    return _games.get_rank_info(xp)
+
+
+def add_xp(user_id: int, amount: int, win_delta: int = 0, duel_delta: int = 0) -> dict:
+    return _games.add_xp(connect, user_id, amount, win_delta, duel_delta)
+
+
+def get_user_game_profile(user_id: int) -> dict:
+    return _games.get_user_game_profile(connect, user_id)
+
+
+def get_daily_usage(user_id: int, kind: str) -> int:
+    return _games.get_daily_usage(connect, user_id, kind)
+
+
+def consume_daily_limit(user_id: int, kind: str, limit: int) -> tuple[bool, int]:
+    return _games.consume_daily_limit(connect, user_id, kind, limit)
+
+
+def add_emoji_puzzle(emojis: str, options: list[str], correct_index: int,
+                     movie_code: str | None = None) -> int:
+    return _games.add_emoji_puzzle(connect, emojis, options, correct_index, movie_code)
+
+
+def get_next_emoji_puzzle(user_id: int) -> dict | None:
+    return _games.get_next_emoji_puzzle(connect, user_id)
+
+
+def submit_emoji_answer(user_id: int, puzzle_id: int, selected_index: int,
+                        reward_tokens: int = 1, xp_reward: int = 15) -> dict | None:
+    return _games.submit_emoji_answer(
+        connect, add_tokens, user_id, puzzle_id, selected_index, reward_tokens, xp_reward
+    )
+
+
+def open_lucky_box(user_id: int, premium_tier: int, box_limit: int,
+                   xp_reward: int = 10, rng=None) -> dict | None:
+    return _games.open_lucky_box(
+        connect, add_tokens, grant_premium, user_id, premium_tier, box_limit, xp_reward, rng=rng
+    )
+
+
+def create_duel(creator_id: int, count: int = 5) -> dict | None:
+    return _games.create_duel(connect, creator_id, count)
+
+
+def get_duel(code: str) -> dict | None:
+    return _games.get_duel(connect, code)
+
+
+def join_duel(code: str, user_id: int) -> dict | None:
+    return _games.join_duel(connect, code, user_id)
+
+
+def get_duel_question(duel: dict, user_id: int) -> dict | None:
+    return _games.get_duel_question(connect, duel, user_id)
+
+
+def submit_duel_answer(code: str, user_id: int, selected_index: int,
+                       win_tokens: int = 3, xp_win: int = 40) -> dict | None:
+    return _games.submit_duel_answer(
+        connect, add_tokens, code, user_id, selected_index, win_tokens, xp_win
+    )
+
+
+def start_group_question(chat_id: int) -> dict | None:
+    return _games.start_group_question(connect, chat_id)
+
+
+def answer_group_question(chat_id: int, user_id: int, full_name: str, selected_index: int,
+                          reward_tokens: int = 1, xp_reward: int = 15) -> dict:
+    return _games.answer_group_question(
+        connect, add_tokens, chat_id, user_id, full_name, selected_index, reward_tokens, xp_reward
+    )
+
+
+def get_group_leaderboard(chat_id: int, limit: int = 10) -> list[dict]:
+    return _games.get_group_leaderboard(connect, chat_id, limit)
+
+
+def get_global_xp_leaderboard(limit: int = 10) -> list[dict]:
+    return _games.get_global_xp_leaderboard(connect, limit)
+
+
+# ============ PROMOKODLAR, SOVG'A VA TELEGRAM STARS ============
+def create_promo_code(code: str, days: int = 0, tokens: int = 0,
+                      max_uses: int = 1, expires_at: int | None = None) -> str | None:
+    return _prem.create_promo_code(connect, code, days, tokens, max_uses, expires_at)
+
+
+def list_promo_codes(limit: int = 20) -> list[dict]:
+    return _prem.list_promo_codes(connect, limit)
+
+
+def delete_promo_code(code: str) -> bool:
+    return _prem.delete_promo_code(connect, code)
+
+
+def redeem_promo_code(user_id: int, code: str) -> dict:
+    return _prem.redeem_promo_code(connect, _add_tokens, _apply_premium, user_id, code)
+
+
+def gift_tokens_as_premium(sender_id: int, recipient_id: int, cost: int, days: int) -> dict:
+    return _prem.gift_tokens_as_premium(connect, _apply_premium, sender_id, recipient_id, cost, days)
+
+
+def record_stars_payment(charge_id: str, user_id: int, stars_amount: int, days: int) -> dict | None:
+    return _prem.record_stars_payment(connect, _apply_premium, charge_id, user_id, stars_amount, days)
+
+
+# ============ 5-BOSQICH: REAKSIYA VA KINO BATTLE ============
+def toggle_episode_reaction(user_id: int, code: str, season: int, episode: int, value: int) -> dict:
+    return _eng.toggle_episode_reaction(connect, user_id, code, season, episode, value)
+
+
+def get_episode_reactions(code: str, season: int, episode: int) -> dict:
+    return _eng.get_episode_reactions(connect, code, season, episode)
+
+
+def create_battle(title_a: str, title_b: str, code_a: str | None = None, code_b: str | None = None) -> int:
+    return _games.create_battle(connect, title_a, title_b, code_a, code_b)
+
+
+def list_active_battles(limit: int = 10) -> list[dict]:
+    return _games.list_active_battles(connect, limit)
+
+
+def get_next_battle_for_user(user_id: int) -> dict | None:
+    return _games.get_next_battle_for_user(connect, user_id)
+
+
+def vote_battle(user_id: int, battle_id: int, choice: str, xp_reward: int = 5) -> dict | None:
+    return _games.vote_battle(connect, user_id, battle_id, choice, xp_reward)
+
+
+def delete_battle(battle_id: int) -> bool:
+    return _games.delete_battle(connect, battle_id)

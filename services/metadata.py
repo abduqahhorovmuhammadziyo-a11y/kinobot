@@ -117,6 +117,24 @@ def parse_info_metadata(info: str, code: str = "") -> dict:
     }
 
 
+_CYR_MAP = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo",
+    "ж": "j", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "x", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "",
+    "ы": "i", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    "ў": "o", "қ": "q", "ғ": "g", "ҳ": "h",
+})
+
+
+def normalize_search_text(text: str) -> str:
+    """Lotin va kirill yozuvlarini yagona shaklga keltiradi (qidiruv uchun)."""
+    s = (text or "").casefold().translate(_CYR_MAP)
+    for ch in ("'", "’", "ʻ", "`", "ʼ", "-"):
+        s = s.replace(ch, "")
+    return " ".join(s.split())
+
+
 def format_card_badges(item: dict, rating_stats: dict | None = None) -> str:
     """Kino yoki serial kartochkasi ostiga ixcham zamonaviy meta-qator qo'shadi."""
     parts = []

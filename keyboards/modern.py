@@ -12,6 +12,7 @@ from db import (
     is_content_subscribed,
     get_adjacent_episodes,
     count_reviews,
+    get_episode_reactions,
 )
 from services.metadata import GENRE_CHOICES, YEAR_CHOICES, LANG_CHOICES
 
@@ -57,7 +58,7 @@ def dashboard_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="🧠 Menga kino tanla", callback_data="mood_start"),
-            InlineKeyboardButton(text="🎮 Kino-O'yin", callback_data="quiz_play"),
+            InlineKeyboardButton(text="🎮 Kino-O'yinlar", callback_data="game_hub"),
         ],
         [
             InlineKeyboardButton(text="🔥 Top kinolar", callback_data="top:0"),
@@ -205,6 +206,14 @@ def episode_player_keyboard(code: str, season: int, episode: int,
         nav.append(InlineKeyboardButton(text=f"Keyingi ({ns}-m {ne}-q) ➡️", callback_data=f"ep:{code}:{ns}:{ne}"))
     if nav:
         rows.append(nav)
+
+    react = get_episode_reactions(code, season, episode)
+    like_txt = f"👍 {react['likes']}" if react["likes"] else "👍"
+    dislike_txt = f"👎 {react['dislikes']}" if react["dislikes"] else "👎"
+    rows.append([
+        InlineKeyboardButton(text=like_txt, callback_data=f"ep_react:{code}:{season}:{episode}:1"),
+        InlineKeyboardButton(text=dislike_txt, callback_data=f"ep_react:{code}:{season}:{episode}:-1"),
+    ])
 
     bottom = [InlineKeyboardButton(text=f"📋 {season}-mavsum qismlari", callback_data=f"ep_list:{code}:{season}")]
     if user_id is not None:

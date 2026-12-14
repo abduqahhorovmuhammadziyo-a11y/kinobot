@@ -126,6 +126,11 @@ def set_rating(connect: Callable, user_id: int, kind: str, code: str, score: int
     conn = connect()
     cur = conn.cursor()
     cur.execute(
+        "SELECT 1 FROM ratings WHERE user_id = ? AND kind = ? AND code = ?",
+        (user_id, kind, code),
+    )
+    is_new = cur.fetchone() is None
+    cur.execute(
         "INSERT INTO ratings (user_id, kind, code, score, updated_at) VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT(user_id, kind, code) DO UPDATE SET "
         "score = excluded.score, updated_at = excluded.updated_at",
@@ -133,7 +138,9 @@ def set_rating(connect: Callable, user_id: int, kind: str, code: str, score: int
     )
     conn.commit()
     conn.close()
-    return get_rating_stats(connect, kind, code, user_id=user_id)
+    res = get_rating_stats(connect, kind, code, user_id=user_id)
+    res["is_new"] = is_new
+    return res
 
 
 def get_rating_stats(connect: Callable, kind: str, code: str, user_id: int | None = None) -> dict:
@@ -405,3 +412,53 @@ def get_user_profile_stats(connect: Callable, user_id: int) -> dict:
         "ratings": ratings_count,
         "subscriptions": subs_count,
     }
+
+
+def toggle_episode_reaction(connect: Callable, user_id: int, code: str,
+                            season: int, episode: int, value: int) -> dict:
+    """Serial qismiga 👍 (1) yoki 👎 (-1) reaksiya qo'yadi / olib tashlaydi."""
+    value = 1 if int(value) >= 1 else -1
+    now = int(time.time())
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT reaction FROM episode_reactions "
+        "WHERE user_id = ? AND series_code = ? AND season_number = ? AND episode_number = ?",
+        (user_id, code, int(season), int(episode)),
+    )
+    row = cur.fetchone()
+    if row and row[0] == value:
+        cur.execute(
+            "DELETE FROM episode_reactions "
+            "WHERE user_id = ? AND series_code = ? AND season_number = ? AND episode_number = ?",
+            (user_id, code, int(season), int(episode)),
+        )
+        user_reaction = 0
+    else:
+        cur.execute(
+            "INSERT INTO episode_reactions (user_id, series_code, season_number, episode_number, reaction, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id, series_code, season_number, episode_number) DO UPDATE SET "
+            "reaction = excluded.reaction, updated_at = excluded.updated_at",
+            (user_id, code, int(season), int(episode), value, now),
+        )
+        user_reaction = value
+    conn.commit()
+    conn.close()
+    stats = get_episode_reactions(connect, code, season, episode)
+    stats["user_reaction"] = user_reaction
+    return stats
+
+
+def get_episode_reactions(connect: Callable, code: str, season: int, episode: int) -> dict:
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT COALESCE(SUM(CASE WHEN reaction = 1 THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN reaction = -1 THEN 1 ELSE 0 END), 0) "
+        "FROM episode_reactions WHERE series_code = ? AND season_number = ? AND episode_number = ?",
+        (code, int(season), int(episode)),
+    )
+    likes, dislikes = cur.fetchone()
+    conn.close()
+    return {"likes": int(likes or 0), "dislikes": int(dislikes or 0)}
