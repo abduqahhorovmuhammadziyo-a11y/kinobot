@@ -4,7 +4,18 @@ import re
 import time
 from html import unescape
 
-DB_NAME = os.getenv("DB_PATH", "uzfilm_unified.db")
+from config import DB_NAME as _DEFAULT_DB_NAME
+from services.metadata import extract_title, parse_info_metadata, strip_html
+from database import engagement as _eng
+from database import quiz as _quiz
+
+DB_NAME = _DEFAULT_DB_NAME
+
+
+def connect():
+    conn = sqlite3.connect(DB_NAME, timeout=10)
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
 
 
 def init_db():
@@ -231,38 +242,159 @@ def init_db():
     cur.execute("PRAGMA table_info(premium_users)")
     if "reminded_expiry" not in [row[1] for row in cur.fetchall()]:
         cur.execute("ALTER TABLE premium_users ADD COLUMN reminded_expiry INTEGER NOT NULL DEFAULT 0")
+
+    # 1-bosqich: Strukturali metama'lumotlar va yangi faollik jadvallari
+    meta_columns = {
+        "title": "TEXT",
+        "year": "INTEGER",
+        "genres": "TEXT",
+        "country": "TEXT",
+        "language": "TEXT",
+        "rating_imdb": "REAL",
+        "duration_min": "INTEGER",
+    }
+    for table in ("movies", "series"):
+        cur.execute(f"PRAGMA table_info({table})")
+        existing = {row[1] for row in cur.fetchall()}
+        for col, col_type in meta_columns.items():
+            if col not in existing:
+                cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
+        cur.execute(f"SELECT code, info, title FROM {table} WHERE title IS NULL OR title = ''")
+        for code, info, _ in cur.fetchall():
+            meta = parse_info_metadata(info, code)
+            cur.execute(
+                f"UPDATE {table} SET title = ?, year = COALESCE(year, ?), genres = COALESCE(genres, ?), "
+                f"country = COALESCE(country, ?), language = COALESCE(language, ?), "
+                f"rating_imdb = COALESCE(rating_imdb, ?), duration_min = COALESCE(duration_min, ?) "
+                f"WHERE code = ?",
+                (
+                    meta["title"], meta["year"], meta["genres"], meta["country"],
+                    meta["language"], meta["rating_imdb"], meta["duration_min"], code,
+                ),
+            )
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS watch_history (
+            user_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            code TEXT NOT NULL,
+            season INTEGER NOT NULL DEFAULT 0,
+            episode INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, kind, code)
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ratings (
+            user_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            code TEXT NOT NULL,
+            score INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, kind, code)
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS content_subscriptions (
+            user_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            code TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, kind, code)
+        )
+    """)
+    # 2-bosqich: Viktorina, streak va qisqa sharhlar
+    cur.execute("PRAGMA table_info(ratings)")
+    if "review" not in {row[1] for row in cur.fetchall()}:
+        cur.execute("ALTER TABLE ratings ADD COLUMN review TEXT")
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS quiz_questions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            question_text TEXT NOT NULL,
+            photo_file_id TEXT,
+            options_json TEXT NOT NULL,
+            correct_index INTEGER NOT NULL,
+            movie_code TEXT,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS quiz_attempts (
+            user_id INTEGER NOT NULL,
+            question_id INTEGER NOT NULL,
+            selected_index INTEGER NOT NULL,
+            is_correct INTEGER NOT NULL,
+            answered_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, question_id)
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_streaks (
+            user_id INTEGER PRIMARY KEY,
+            current_streak INTEGER NOT NULL DEFAULT 0,
+            best_streak INTEGER NOT NULL DEFAULT 0,
+            last_play_day TEXT,
+            total_correct INTEGER NOT NULL DEFAULT 0,
+            total_played INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    _quiz.seed_starter_quizzes(cur)
     conn.commit()
-    conn.close()
+    try:
+        cur.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
+    finally:
+        cur.close()
+        conn.close()
 
 
 # ============ FILMLAR ============
 def add_movie(code: str, poster_file_id: str, video_file_id: str, info: str, premium_level: int = 0,
-              hd_video_file_id: str = None):
+              hd_video_file_id: str = None, meta: dict | None = None):
     """premium_level: 0 - oddiy, 1 - Standart premium, 2 - VIP premium. hd_video_file_id - 1080p versiya (ixtiyoriy)"""
     level = max(0, min(int(premium_level), 2))
-    conn = sqlite3.connect(DB_NAME)
+    parsed = parse_info_metadata(info, code)
+    if meta:
+        parsed.update({k: v for k, v in meta.items() if v is not None})
+    conn = connect()
     cur = conn.cursor()
     cur.execute(
-        "INSERT OR REPLACE INTO movies (code, poster_file_id, video_file_id, info, is_premium, premium_level, "
-        "hd_video_file_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (code, poster_file_id, video_file_id, info, 1 if level > 0 else 0, level, hd_video_file_id)
+        "INSERT OR REPLACE INTO movies "
+        "(code, poster_file_id, video_file_id, info, is_premium, premium_level, hd_video_file_id, "
+        "title, year, genres, country, language, rating_imdb, duration_min) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            code, poster_file_id, video_file_id, info, 1 if level > 0 else 0, level, hd_video_file_id,
+            parsed["title"], parsed["year"], parsed["genres"], parsed["country"],
+            parsed["language"], parsed["rating_imdb"], parsed["duration_min"],
+        ),
     )
     conn.commit()
     conn.close()
 
 
 def get_movie(code: str):
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
     cur.execute(
-        "SELECT code, poster_file_id, video_file_id, info, premium_level, hd_video_file_id FROM movies WHERE code = ?",
-        (code,)
+        "SELECT code, poster_file_id, video_file_id, info, premium_level, hd_video_file_id, "
+        "title, year, genres, country, language, rating_imdb, duration_min, views "
+        "FROM movies WHERE code = ?",
+        (code,),
     )
     row = cur.fetchone()
     conn.close()
     if row:
-        return {"code": row[0], "poster_file_id": row[1], "video_file_id": row[2], "info": row[3],
-                "premium_level": row[4], "is_premium": row[4] > 0, "hd_video_file_id": row[5]}
+        return {
+            "code": row[0], "poster_file_id": row[1], "video_file_id": row[2], "info": row[3],
+            "premium_level": row[4], "is_premium": row[4] > 0, "hd_video_file_id": row[5],
+            "title": row[6] or extract_title(row[3], row[0]),
+            "year": row[7], "genres": row[8], "country": row[9], "language": row[10],
+            "rating_imdb": row[11], "duration_min": row[12], "views": row[13] or 0,
+        }
     return None
 
 
@@ -300,12 +432,13 @@ def count_movies_without_hd() -> int:
 
 
 def delete_movie(code: str) -> bool:
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
     cur.execute("DELETE FROM movies WHERE code = ?", (code,))
     deleted = cur.rowcount > 0
     if deleted:
-        cur.execute("DELETE FROM favorites WHERE kind = 'movie' AND code = ?", (code,))
+        for tbl in ("favorites", "watch_history", "ratings", "content_subscriptions"):
+            cur.execute(f"DELETE FROM {tbl} WHERE kind = 'movie' AND code = ?", (code,))
     conn.commit()
     conn.close()
     return deleted
@@ -321,40 +454,61 @@ def count_movies() -> int:
 
 
 # ============ SERIALLAR ============
-def add_series(code: str, poster_file_id: str, info: str, seasons_count: int, premium_level: int = 0):
+def add_series(code: str, poster_file_id: str, info: str, seasons_count: int, premium_level: int = 0,
+               meta: dict | None = None):
     """premium_level: 0 - oddiy, 1 - Standart premium, 2 - VIP premium"""
     level = max(0, min(int(premium_level), 2))
-    conn = sqlite3.connect(DB_NAME)
+    parsed = parse_info_metadata(info, code)
+    if meta:
+        parsed.update({k: v for k, v in meta.items() if v is not None})
+    conn = connect()
     cur = conn.cursor()
     cur.execute(
-        "INSERT OR REPLACE INTO series (code, poster_file_id, info, seasons_count, is_premium, premium_level) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (code, poster_file_id, info, seasons_count, 1 if level > 0 else 0, level)
+        "INSERT OR REPLACE INTO series "
+        "(code, poster_file_id, info, seasons_count, is_premium, premium_level, "
+        "title, year, genres, country, language, rating_imdb, duration_min) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            code, poster_file_id, info, seasons_count, 1 if level > 0 else 0, level,
+            parsed["title"], parsed["year"], parsed["genres"], parsed["country"],
+            parsed["language"], parsed["rating_imdb"], parsed["duration_min"],
+        ),
     )
     conn.commit()
     conn.close()
 
 
 def get_series(code: str):
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
-    cur.execute("SELECT code, poster_file_id, info, seasons_count, premium_level FROM series WHERE code = ?", (code,))
+    cur.execute(
+        "SELECT code, poster_file_id, info, seasons_count, premium_level, "
+        "title, year, genres, country, language, rating_imdb, duration_min, views "
+        "FROM series WHERE code = ?",
+        (code,),
+    )
     row = cur.fetchone()
     conn.close()
     if row:
-        return {"code": row[0], "poster_file_id": row[1], "info": row[2], "seasons_count": row[3],
-                "premium_level": row[4], "is_premium": row[4] > 0}
+        return {
+            "code": row[0], "poster_file_id": row[1], "info": row[2], "seasons_count": row[3],
+            "premium_level": row[4], "is_premium": row[4] > 0,
+            "title": row[5] or extract_title(row[2], row[0]),
+            "year": row[6], "genres": row[7], "country": row[8], "language": row[9],
+            "rating_imdb": row[10], "duration_min": row[11], "views": row[12] or 0,
+        }
     return None
 
 
 def delete_series(code: str) -> bool:
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
     cur.execute("DELETE FROM episodes WHERE series_code = ?", (code,))
     cur.execute("DELETE FROM series WHERE code = ?", (code,))
     deleted = cur.rowcount > 0
     if deleted:
-        cur.execute("DELETE FROM favorites WHERE kind = 'series' AND code = ?", (code,))
+        for tbl in ("favorites", "watch_history", "ratings", "content_subscriptions"):
+            cur.execute(f"DELETE FROM {tbl} WHERE kind = 'series' AND code = ?", (code,))
     conn.commit()
     conn.close()
     return deleted
@@ -1265,22 +1419,6 @@ def get_sponsor_stats(sponsor_id: int) -> dict:
 
 
 # ============ QIDIRUV, KATALOG VA SEVIMLILAR ============
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
-
-
-def strip_html(text: str) -> str:
-    """HTML teglarini olib tashlaydi va belgilarni oddiy matnga aylantiradi."""
-    return unescape(_HTML_TAG_RE.sub(" ", text or "")).strip()
-
-
-def extract_title(info: str, code: str) -> str:
-    """Kontent tavsifidan qisqa nomni ajratib oladi."""
-    clean = unescape(_HTML_TAG_RE.sub("", info or ""))
-    for line in clean.splitlines():
-        line = line.strip()
-        if line:
-            return line if len(line) <= 45 else line[:42].rstrip() + "..."
-    return f"Kod #{code}"
 
 
 def _content_row_to_dict(kind: str, code: str, info: str, premium_level: int, poster_file_id: str) -> dict:
@@ -1345,15 +1483,15 @@ def get_latest_content(limit: int = 8, offset: int = 0) -> dict:
 
 # ============ KO'RISHLAR, ESLATMA VA TAHRIRLASH ============
 _ALLOWED_EDIT_FIELDS = {
-    "movie": {"info", "poster_file_id", "video_file_id", "hd_video_file_id"},
-    "series": {"info", "poster_file_id"},
+    "movie": {"info", "poster_file_id", "video_file_id", "hd_video_file_id", "title", "year", "genres", "language", "rating_imdb"},
+    "series": {"info", "poster_file_id", "title", "year", "genres", "language", "rating_imdb"},
 }
 
 
 def increment_views(kind: str, code: str):
     """Kino yoki serial ko'rishlar sonini 1 taga oshiradi."""
     table = "movies" if kind == "movie" else "series"
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
     cur.execute(f"UPDATE {table} SET views = views + 1 WHERE code = ?", (code,))
     conn.commit()
@@ -1362,7 +1500,7 @@ def increment_views(kind: str, code: str):
 
 def get_top_content(limit: int = 8, offset: int = 0) -> dict:
     """Eng ko'p ko'rilgan kino va seriallarni sahifalab qaytaradi."""
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
     cur.execute("SELECT (SELECT COUNT(*) FROM movies) + (SELECT COUNT(*) FROM series)")
     total = cur.fetchone()[0]
@@ -1389,10 +1527,17 @@ def update_content_field(kind: str, code: str, field: str, value) -> bool:
     if field not in _ALLOWED_EDIT_FIELDS.get(kind, ()):
         return False
     table = "movies" if kind == "movie" else "series"
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
     cur.execute(f"UPDATE {table} SET {field} = ? WHERE code = ?", (value, code))
     updated = cur.rowcount > 0
+    if updated and field == "info":
+        meta = parse_info_metadata(value, code)
+        cur.execute(
+            f"UPDATE {table} SET title = ?, year = COALESCE(?, year), genres = COALESCE(?, genres), "
+            f"language = COALESCE(?, language), rating_imdb = COALESCE(?, rating_imdb) WHERE code = ?",
+            (meta["title"], meta["year"], meta["genres"], meta["language"], meta["rating_imdb"], code),
+        )
     conn.commit()
     conn.close()
     return updated
@@ -1401,7 +1546,7 @@ def update_content_field(kind: str, code: str, field: str, value) -> bool:
 def get_expiring_premium_users(within_seconds: int = 48 * 3600) -> list:
     """Muddati `within_seconds` ichida tugaydigan va hali eslatilmagan foydalanuvchilarni qaytaradi."""
     now = int(time.time())
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
     cur.execute(
         "SELECT user_id, expires_at, tier FROM premium_users "
@@ -1415,7 +1560,7 @@ def get_expiring_premium_users(within_seconds: int = 48 * 3600) -> list:
 
 def mark_premium_reminded(user_id: int, expires_at: int):
     """Foydalanuvchiga joriy muddat bo'yicha eslatma yuborilganini belgilaydi."""
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
     cur.execute(
         "UPDATE premium_users SET reminded_expiry = ? WHERE user_id = ? AND reminded_expiry < ?",
@@ -1427,7 +1572,7 @@ def mark_premium_reminded(user_id: int, expires_at: int):
 
 def get_random_content():
     """Tasodifiy bitta kino yoki serialni qaytaradi."""
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
     cur.execute(
         "SELECT kind, code, info, premium_level, poster_file_id FROM ("
@@ -1444,7 +1589,7 @@ def get_random_content():
 
 
 def is_favorite(user_id: int, kind: str, code: str) -> bool:
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
     cur.execute("SELECT 1 FROM favorites WHERE user_id = ? AND kind = ? AND code = ?", (user_id, kind, code))
     found = cur.fetchone() is not None
@@ -1454,7 +1599,7 @@ def is_favorite(user_id: int, kind: str, code: str) -> bool:
 
 def toggle_favorite(user_id: int, kind: str, code: str) -> bool:
     """Sevimlilarga qo'shadi yoki olib tashlaydi. Qo'shilgan bo'lsa True qaytaradi."""
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
     cur.execute("SELECT 1 FROM favorites WHERE user_id = ? AND kind = ? AND code = ?", (user_id, kind, code))
     if cur.fetchone():
@@ -1473,7 +1618,7 @@ def toggle_favorite(user_id: int, kind: str, code: str) -> bool:
 
 def get_favorites(user_id: int, limit: int = 8, offset: int = 0) -> dict:
     """Foydalanuvchining sevimli kino va seriallarini sahifalab qaytaradi."""
-    conn = sqlite3.connect(DB_NAME)
+    conn = connect()
     cur = conn.cursor()
     base_sql = (
         "SELECT 'movie' AS kind, m.code, m.info, m.premium_level, m.poster_file_id, f.added_at "
@@ -1495,83 +1640,101 @@ def get_favorites(user_id: int, limit: int = 8, offset: int = 0) -> dict:
     return {"items": items, "total": total}
 
 
-# ============ KO'RISHLAR, ESLATMA VA TAHRIRLASH ============
-_ALLOWED_EDIT_FIELDS = {
-    "movie": {"info", "poster_file_id", "video_file_id", "hd_video_file_id"},
-    "series": {"info", "poster_file_id"},
-}
+# ============ 1-BOSQICH: KO'RISH TARIXI, BAHOLAR, FILTR VA TAVSIYALAR ============
+def record_watch(user_id: int, kind: str, code: str, season: int = 0, episode: int = 0):
+    return _eng.record_watch(connect, user_id, kind, code, season, episode)
 
 
-def increment_views(kind: str, code: str):
-    """Kino yoki serial ko'rishlar sonini 1 taga oshiradi."""
-    table = "movies" if kind == "movie" else "series"
-    conn = sqlite3.connect(DB_NAME)
-    cur = conn.cursor()
-    cur.execute(f"UPDATE {table} SET views = views + 1 WHERE code = ?", (code,))
-    conn.commit()
-    conn.close()
+def get_last_watched(user_id: int) -> dict | None:
+    return _eng.get_last_watched(connect, user_id)
 
 
-def get_top_content(limit: int = 8, offset: int = 0) -> dict:
-    """Eng ko'p ko'rilgan kino va seriallarni sahifalab qaytaradi."""
-    conn = sqlite3.connect(DB_NAME)
-    cur = conn.cursor()
-    cur.execute("SELECT (SELECT COUNT(*) FROM movies) + (SELECT COUNT(*) FROM series)")
-    total = cur.fetchone()[0]
-    cur.execute(
-        "SELECT kind, code, info, premium_level, poster_file_id, views FROM ("
-        "  SELECT 'movie' AS kind, code, info, premium_level, poster_file_id, views, rowid AS rid FROM movies "
-        "  UNION ALL "
-        "  SELECT 'series' AS kind, code, info, premium_level, poster_file_id, views, rowid AS rid FROM series"
-        ") ORDER BY views DESC, rid DESC LIMIT ? OFFSET ?",
-        (limit, offset)
+def get_last_watched_for_series(user_id: int, code: str) -> dict | None:
+    return _eng.get_last_watched_for_series(connect, user_id, code)
+
+
+def get_watch_history(user_id: int, limit: int = 8, offset: int = 0) -> dict:
+    return _eng.get_watch_history(connect, user_id, limit, offset)
+
+
+def set_rating(user_id: int, kind: str, code: str, score: int) -> dict:
+    return _eng.set_rating(connect, user_id, kind, code, score)
+
+
+def get_rating_stats(kind: str, code: str, user_id: int | None = None) -> dict:
+    return _eng.get_rating_stats(connect, kind, code, user_id)
+
+
+def toggle_content_subscription(user_id: int, kind: str, code: str) -> bool:
+    return _eng.toggle_content_subscription(connect, user_id, kind, code)
+
+
+def is_content_subscribed(user_id: int, kind: str, code: str) -> bool:
+    return _eng.is_content_subscribed(connect, user_id, kind, code)
+
+
+def get_content_subscribers(kind: str, code: str) -> list[int]:
+    return _eng.get_content_subscribers(connect, kind, code)
+
+
+def get_adjacent_episodes(code: str, season: int, episode: int) -> dict:
+    return _eng.get_adjacent_episodes(connect, code, season, episode)
+
+
+def filter_content(kind: str = "all", genre: str = "all", year_bucket: str = "all",
+                   lang: str = "all", min_rating: float = 0.0, sort: str = "latest",
+                   limit: int = 8, offset: int = 0) -> dict:
+    return _eng.filter_content(connect, kind, genre, year_bucket, lang, min_rating, sort, limit, offset)
+
+
+def get_similar_content(kind: str, code: str, limit: int = 6) -> list[dict]:
+    return _eng.get_similar_content(connect, kind, code, limit)
+
+
+def get_mood_recommendations(mood: str, kind: str = "all", limit: int = 3) -> list[dict]:
+    return _eng.get_mood_recommendations(connect, mood, kind, limit)
+
+
+def get_user_profile_stats(user_id: int) -> dict:
+    return _eng.get_user_profile_stats(connect, user_id)
+
+
+# ============ 2-BOSQICH: KINO VIKTORINA, STREAK VA SHARHLAR ============
+def add_quiz_question(question_text: str, options: list[str], correct_index: int,
+                      photo_file_id: str | None = None, movie_code: str | None = None) -> int:
+    return _quiz.add_quiz_question(connect, question_text, options, correct_index, photo_file_id, movie_code)
+
+
+def count_active_quizzes() -> int:
+    return _quiz.count_active_quizzes(connect)
+
+
+def get_next_quiz_for_user(user_id: int) -> dict | None:
+    return _quiz.get_next_quiz_for_user(connect, user_id)
+
+
+def submit_quiz_answer(user_id: int, question_id: int, selected_index: int,
+                       reward_tokens: int = 1, streak_bonus: int = 2) -> dict | None:
+    return _quiz.submit_quiz_answer(
+        connect, add_tokens, user_id, question_id, selected_index, reward_tokens, streak_bonus
     )
-    rows = cur.fetchall()
-    conn.close()
-    items = []
-    for k, c, info, lvl, p, views in rows:
-        item = _content_row_to_dict(k, c, info, lvl, p)
-        item["views"] = views
-        items.append(item)
-    return {"items": items, "total": total}
 
 
-def update_content_field(kind: str, code: str, field: str, value) -> bool:
-    """Kino yoki serialning ruxsat etilgan maydonini yangilaydi."""
-    if field not in _ALLOWED_EDIT_FIELDS.get(kind, ()):
-        return False
-    table = "movies" if kind == "movie" else "series"
-    conn = sqlite3.connect(DB_NAME)
-    cur = conn.cursor()
-    cur.execute(f"UPDATE {table} SET {field} = ? WHERE code = ?", (value, code))
-    updated = cur.rowcount > 0
-    conn.commit()
-    conn.close()
-    return updated
+def get_user_quiz_stats(user_id: int) -> dict:
+    return _quiz.get_user_quiz_stats(connect, user_id)
 
 
-def get_expiring_premium_users(within_seconds: int = 48 * 3600) -> list:
-    """Muddati `within_seconds` ichida tugaydigan va hali eslatilmagan foydalanuvchilarni qaytaradi."""
-    now = int(time.time())
-    conn = sqlite3.connect(DB_NAME)
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT user_id, expires_at, tier FROM premium_users "
-        "WHERE expires_at > ? AND expires_at <= ? AND reminded_expiry < expires_at",
-        (now, now + within_seconds)
-    )
-    rows = cur.fetchall()
-    conn.close()
-    return [{"user_id": r[0], "expires_at": r[1], "tier": r[2]} for r in rows]
+def get_quiz_leaderboard(limit: int = 10) -> list[dict]:
+    return _quiz.get_quiz_leaderboard(connect, limit)
 
 
-def mark_premium_reminded(user_id: int, expires_at: int):
-    """Foydalanuvchiga joriy muddat bo'yicha eslatma yuborilganini belgilaydi."""
-    conn = sqlite3.connect(DB_NAME)
-    cur = conn.cursor()
-    cur.execute(
-        "UPDATE premium_users SET reminded_expiry = ? WHERE user_id = ? AND reminded_expiry < ?",
-        (expires_at, user_id, expires_at)
-    )
-    conn.commit()
-    conn.close()
+def save_review(user_id: int, kind: str, code: str, review: str) -> bool:
+    return _quiz.save_review(connect, user_id, kind, code, review)
+
+
+def get_reviews(kind: str, code: str, limit: int = 10) -> list[dict]:
+    return _quiz.get_reviews(connect, kind, code, limit)
+
+
+def count_reviews(kind: str, code: str) -> int:
+    return _quiz.count_reviews(connect, kind, code)
