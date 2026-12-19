@@ -259,6 +259,7 @@ def get_user_game_profile(connect: Callable, user_id: int) -> dict:
     info["duels_played"] = duels_played
     info["quiz_used_today"] = limits.get("quiz", 0)
     info["box_used_today"] = limits.get("box", 0)
+    info["game_tokens_today"] = limits.get("game_tok", 0)
     return info
 
 
@@ -298,6 +299,68 @@ def consume_daily_limit(connect: Callable, user_id: int, kind: str, limit: int) 
     conn.commit()
     conn.close()
     return allowed, used
+
+
+def consume_daily_allowance(connect: Callable, user_id: int, kind: str,
+                            amount: int, limit: int) -> int:
+    """Kunlik limit doirasida ko'pi bilan `amount` birlik ajratadi va haqiqatda berilgan miqdorni qaytaradi."""
+    if amount <= 0 or limit <= 0:
+        return 0
+    today = _today_str()
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute("BEGIN IMMEDIATE")
+    cur.execute(
+        "INSERT OR IGNORE INTO daily_limits (user_id, day, kind, used) VALUES (?, ?, ?, 0)",
+        (user_id, today, kind),
+    )
+    cur.execute(
+        "SELECT used FROM daily_limits WHERE user_id = ? AND day = ? AND kind = ?",
+        (user_id, today, kind),
+    )
+    used = cur.fetchone()[0]
+    grant = max(0, min(int(amount), int(limit) - int(used)))
+    if grant > 0:
+        cur.execute(
+            "UPDATE daily_limits SET used = used + ? WHERE user_id = ? AND day = ? AND kind = ?",
+            (grant, user_id, today, kind),
+        )
+    conn.commit()
+    conn.close()
+    return grant
+
+
+def grant_capped_game_tokens(connect: Callable, add_tokens_fn: Callable, user_id: int,
+                             amount: int, reason: str, daily_token_cap: int | None = None,
+                             source_kind: str | None = None,
+                             source_limit: int | None = None) -> int:
+    """O'yin token mukofotini kunlik umumiy va manba limitlari doirasida atomik beradi."""
+    grant = int(amount)
+    if grant <= 0:
+        return 0
+    if source_kind and source_limit is not None:
+        grant = consume_daily_allowance(connect, user_id, source_kind, grant, source_limit)
+    if grant > 0 and daily_token_cap is not None:
+        grant = consume_daily_allowance(connect, user_id, "game_tok", grant, daily_token_cap)
+    if grant > 0:
+        add_tokens_fn(user_id, grant, reason)
+    return grant
+
+
+def get_group_cooldown_left(connect: Callable, chat_id: int, cooldown_seconds: int) -> int:
+    """Guruhda keyingi savolgacha qolgan kutish soniyasini qaytaradi (0 = tayyor)."""
+    if cooldown_seconds <= 0:
+        return 0
+    now = int(time.time())
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute("SELECT updated_at FROM group_games WHERE chat_id = ?", (chat_id,))
+    row = cur.fetchone()
+    conn.close()
+    if not row or not row[0]:
+        return 0
+    left = int(cooldown_seconds) - (now - int(row[0]))
+    return max(0, left)
 
 
 # ============ EMOJI TOPISHMOQ ============
@@ -342,7 +405,8 @@ def get_next_emoji_puzzle(connect: Callable, user_id: int) -> dict | None:
 
 def submit_emoji_answer(connect: Callable, add_tokens_fn: Callable, user_id: int,
                         puzzle_id: int, selected_index: int,
-                        reward_tokens: int = 1, xp_reward: int = 15) -> dict | None:
+                        reward_tokens: int = 1, xp_reward: int = 15,
+                        daily_token_cap: int | None = None) -> dict | None:
     now = int(time.time())
     conn = connect()
     cur = conn.cursor()
@@ -373,15 +437,20 @@ def submit_emoji_answer(connect: Callable, add_tokens_fn: Callable, user_id: int
     conn.close()
 
     tokens_earned = 0
+    cap_reached = False
     if is_correct and reward_tokens > 0:
-        tokens_earned = reward_tokens
-        add_tokens_fn(user_id, reward_tokens, "emoji_correct")
+        tokens_earned = grant_capped_game_tokens(
+            connect, add_tokens_fn, user_id, reward_tokens, "emoji_correct",
+            daily_token_cap=daily_token_cap,
+        )
+        cap_reached = tokens_earned < reward_tokens
 
     return {
         "is_correct": bool(is_correct),
         "correct_answer": options[correct_index] if 0 <= correct_index < len(options) else "",
         "movie_code": movie_code,
         "tokens_earned": tokens_earned,
+        "token_cap_reached": cap_reached,
         "xp_earned": xp_earned,
     }
 
@@ -389,7 +458,8 @@ def submit_emoji_answer(connect: Callable, add_tokens_fn: Callable, user_id: int
 # ============ SIRLI KINO QUTISI (LUCKY BOX) ============
 def open_lucky_box(connect: Callable, add_tokens_fn: Callable, grant_premium_fn: Callable,
                    user_id: int, premium_tier: int, box_limit: int,
-                   xp_reward: int = 10, rng: random.Random | None = None) -> dict | None:
+                   xp_reward: int = 10, rng: random.Random | None = None,
+                   daily_token_cap: int | None = None) -> dict | None:
     """Kunlik limit doirasida Sirli Qutini ochadi. Limit tugagan bo'lsa None."""
     allowed, used = consume_daily_limit(connect, user_id, "box", box_limit)
     if not allowed:
@@ -407,18 +477,34 @@ def open_lucky_box(connect: Callable, add_tokens_fn: Callable, grant_premium_fn:
         vip_days_won = 1
         grant_premium_fn(user_id, 1, 1)
         xp_won += 20
-        label = "🎁 1 kunlik Standart Premium!"
+        label = "🎁 1 kunlik Premium!"
     elif roll < 0.30:
-        prize_type = "jackpot_tokens"
-        tokens_won = 5 if premium_tier > 0 else 3
-        add_tokens_fn(user_id, tokens_won, "lucky_box_jackpot")
-        xp_won += 15
-        label = f"💰 Jackpot! +{tokens_won} token"
+        raw_tokens = 5 if premium_tier > 0 else 3
+        tokens_won = grant_capped_game_tokens(
+            connect, add_tokens_fn, user_id, raw_tokens, "lucky_box_jackpot",
+            daily_token_cap=daily_token_cap,
+        )
+        if tokens_won > 0:
+            prize_type = "jackpot_tokens"
+            xp_won += 15
+            label = f"💰 Jackpot! +{tokens_won} token"
+        else:
+            prize_type = "xp"
+            xp_won = 35
+            label = f"⚡ +{xp_won} XP (kunlik token limiti to'lgan)"
     elif roll < 0.72:
-        prize_type = "tokens"
-        tokens_won = 2 if premium_tier > 0 else 1
-        add_tokens_fn(user_id, tokens_won, "lucky_box")
-        label = f"🪙 +{tokens_won} token"
+        raw_tokens = 2 if premium_tier > 0 else 1
+        tokens_won = grant_capped_game_tokens(
+            connect, add_tokens_fn, user_id, raw_tokens, "lucky_box",
+            daily_token_cap=daily_token_cap,
+        )
+        if tokens_won > 0:
+            prize_type = "tokens"
+            label = f"🪙 +{tokens_won} token"
+        else:
+            prize_type = "xp"
+            xp_won = 25
+            label = f"⚡ +{xp_won} XP (kunlik token limiti to'lgan)"
     else:
         prize_type = "xp"
         xp_won = 35 if premium_tier > 0 else 25
@@ -534,7 +620,10 @@ def get_duel_question(connect: Callable, duel: dict, user_id: int) -> dict | Non
 
 def submit_duel_answer(connect: Callable, add_tokens_fn: Callable, code: str,
                        user_id: int, selected_index: int,
-                       win_tokens: int = 3, xp_win: int = 40) -> dict | None:
+                       win_tokens: int = 3, xp_win: int = 40,
+                       draw_tokens: int = 1,
+                       daily_source_limit: int | None = None,
+                       daily_token_cap: int | None = None) -> dict | None:
     code = code.upper()
     now = int(time.time())
     conn = connect()
@@ -612,12 +701,34 @@ def submit_duel_answer(connect: Callable, add_tokens_fn: Callable, code: str,
     conn.commit()
     conn.close()
 
+    winner_tokens_awarded = 0
+    creator_tokens_awarded = 0
+    opponent_tokens_awarded = 0
     if just_finished:
         if winner_id and winner_id > 0:
-            add_tokens_fn(winner_id, win_tokens, f"duel_win_{code}")
-        else:
-            add_tokens_fn(creator_id, 1, f"duel_draw_{code}")
-            add_tokens_fn(opponent_id, 1, f"duel_draw_{code}")
+            winner_tokens_awarded = grant_capped_game_tokens(
+                connect, add_tokens_fn, winner_id, win_tokens, f"duel_win_{code}",
+                daily_token_cap=daily_token_cap,
+                source_kind="duel_tok" if daily_source_limit is not None else None,
+                source_limit=daily_source_limit,
+            )
+            if winner_id == creator_id:
+                creator_tokens_awarded = winner_tokens_awarded
+            else:
+                opponent_tokens_awarded = winner_tokens_awarded
+        elif draw_tokens > 0:
+            creator_tokens_awarded = grant_capped_game_tokens(
+                connect, add_tokens_fn, creator_id, draw_tokens, f"duel_draw_{code}",
+                daily_token_cap=daily_token_cap,
+                source_kind="duel_tok" if daily_source_limit is not None else None,
+                source_limit=daily_source_limit,
+            )
+            opponent_tokens_awarded = grant_capped_game_tokens(
+                connect, add_tokens_fn, opponent_id, draw_tokens, f"duel_draw_{code}",
+                daily_token_cap=daily_token_cap,
+                source_kind="duel_tok" if daily_source_limit is not None else None,
+                source_limit=daily_source_limit,
+            )
 
     return {
         "code": code,
@@ -632,6 +743,9 @@ def submit_duel_answer(connect: Callable, add_tokens_fn: Callable, code: str,
         "status": status,
         "just_finished": just_finished,
         "winner_id": winner_id,
+        "winner_tokens": winner_tokens_awarded,
+        "creator_tokens": creator_tokens_awarded,
+        "opponent_tokens": opponent_tokens_awarded,
     }
 
 
@@ -667,7 +781,9 @@ def start_group_question(connect: Callable, chat_id: int) -> dict | None:
 
 def answer_group_question(connect: Callable, add_tokens_fn: Callable, chat_id: int,
                           user_id: int, full_name: str, selected_index: int,
-                          reward_tokens: int = 1, xp_reward: int = 15) -> dict:
+                          reward_tokens: int = 1, xp_reward: int = 15,
+                          daily_source_limit: int | None = None,
+                          daily_token_cap: int | None = None) -> dict:
     conn = connect()
     cur = conn.cursor()
     cur.execute("SELECT question_id, answered_by, active FROM group_games WHERE chat_id = ?", (chat_id,))
@@ -708,15 +824,24 @@ def answer_group_question(connect: Callable, add_tokens_fn: Callable, chat_id: i
     conn.commit()
     conn.close()
 
+    tokens_earned = 0
+    cap_reached = False
     if reward_tokens > 0:
-        add_tokens_fn(user_id, reward_tokens, "group_game_win")
+        tokens_earned = grant_capped_game_tokens(
+            connect, add_tokens_fn, user_id, reward_tokens, "group_game_win",
+            daily_token_cap=daily_token_cap,
+            source_kind="group_tok" if daily_source_limit is not None else None,
+            source_limit=daily_source_limit,
+        )
+        cap_reached = tokens_earned < reward_tokens
 
     return {
         "status": "won",
         "winner_id": user_id,
         "winner_name": clean_name,
         "correct_answer": options[correct_idx] if 0 <= correct_idx < len(options) else "",
-        "tokens_earned": reward_tokens,
+        "tokens_earned": tokens_earned,
+        "token_cap_reached": cap_reached,
         "xp_earned": xp_reward,
     }
 

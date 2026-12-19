@@ -118,7 +118,8 @@ def _yesterday_str(ts: int | None = None) -> str:
 
 def submit_quiz_answer(connect: Callable, add_tokens_fn: Callable, user_id: int,
                        question_id: int, selected_index: int,
-                       reward_tokens: int = 1, streak_bonus: int = 2) -> dict | None:
+                       reward_tokens: int = 1, streak_bonus: int = 2,
+                       daily_token_cap: int | None = None) -> dict | None:
     """Viktorina javobini tekshiradi, streak va token hisoblaydi. Allaqachon javob berilgan bo'lsa None."""
     now = int(time.time())
     conn = connect()
@@ -190,9 +191,14 @@ def submit_quiz_answer(connect: Callable, add_tokens_fn: Callable, user_id: int,
 
     tokens_earned = 0
     bonus_earned = 0
+    cap_reached = False
     if is_correct:
-        tokens_earned = reward_tokens
-        add_tokens_fn(user_id, reward_tokens, "quiz_correct")
+        from database.games import grant_capped_game_tokens
+        tokens_earned = grant_capped_game_tokens(
+            connect, add_tokens_fn, user_id, reward_tokens, "quiz_correct",
+            daily_token_cap=daily_token_cap,
+        )
+        cap_reached = tokens_earned < reward_tokens
         if streak_advanced and new_streak > 0 and new_streak % 5 == 0:
             bonus_earned = streak_bonus
             add_tokens_fn(user_id, streak_bonus, f"quiz_streak_{new_streak}")
@@ -208,6 +214,7 @@ def submit_quiz_answer(connect: Callable, add_tokens_fn: Callable, user_id: int,
         "total_played": new_played,
         "tokens_earned": tokens_earned,
         "bonus_earned": bonus_earned,
+        "token_cap_reached": cap_reached,
     }
 
 

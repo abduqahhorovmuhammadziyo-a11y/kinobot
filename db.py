@@ -364,6 +364,23 @@ def init_db():
             PRIMARY KEY (user_id, series_code, season_number, episode_number)
         )
     """)
+    # 7-bosqich: TMDB resurslari va qisqa video (treyler) ustunlari
+    tmdb_columns = {
+        "trailer_video_file_id": "TEXT",
+        "trailer_url": "TEXT",
+        "tmdb_id": "INTEGER",
+        "backdrop_url": "TEXT",
+        "cast_names": "TEXT",
+        "director": "TEXT",
+        "imdb_id": "TEXT",
+    }
+    for table in ("movies", "series"):
+        cur.execute(f"PRAGMA table_info({table})")
+        existing = {row[1] for row in cur.fetchall()}
+        for col, col_type in tmdb_columns.items():
+            if col not in existing:
+                cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
+
     _quiz.seed_starter_quizzes(cur)
     _games.init_games_tables(cur)
     _prem.init_premium_tables(cur)
@@ -379,23 +396,29 @@ def init_db():
 
 # ============ FILMLAR ============
 def add_movie(code: str, poster_file_id: str, video_file_id: str, info: str, premium_level: int = 0,
-              hd_video_file_id: str = None, meta: dict | None = None):
+              hd_video_file_id: str = None, meta: dict | None = None,
+              trailer_video_file_id: str = None, trailer_url: str = None):
     """premium_level: 0 - oddiy, 1 - Standart premium, 2 - VIP premium. hd_video_file_id - 1080p versiya (ixtiyoriy)"""
     level = max(0, min(int(premium_level), 2))
     parsed = parse_info_metadata(info, code)
     if meta:
         parsed.update({k: v for k, v in meta.items() if v is not None})
+    eff_trailer_url = trailer_url if trailer_url is not None else parsed.get("trailer_url")
     conn = connect()
     cur = conn.cursor()
     cur.execute(
         "INSERT OR REPLACE INTO movies "
         "(code, poster_file_id, video_file_id, info, is_premium, premium_level, hd_video_file_id, "
-        "title, year, genres, country, language, rating_imdb, duration_min) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "title, year, genres, country, language, rating_imdb, duration_min, "
+        "trailer_video_file_id, trailer_url, tmdb_id, backdrop_url, cast_names, director, imdb_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             code, poster_file_id, video_file_id, info, 1 if level > 0 else 0, level, hd_video_file_id,
             parsed["title"], parsed["year"], parsed["genres"], parsed["country"],
             parsed["language"], parsed["rating_imdb"], parsed["duration_min"],
+            trailer_video_file_id, eff_trailer_url,
+            parsed.get("tmdb_id"), parsed.get("backdrop_url"), parsed.get("cast_names"),
+            parsed.get("director"), parsed.get("imdb_id"),
         ),
     )
     conn.commit()
@@ -407,7 +430,8 @@ def get_movie(code: str):
     cur = conn.cursor()
     cur.execute(
         "SELECT code, poster_file_id, video_file_id, info, premium_level, hd_video_file_id, "
-        "title, year, genres, country, language, rating_imdb, duration_min, views "
+        "title, year, genres, country, language, rating_imdb, duration_min, views, "
+        "trailer_video_file_id, trailer_url, tmdb_id, backdrop_url, cast_names, director, imdb_id "
         "FROM movies WHERE code = ?",
         (code,),
     )
@@ -420,6 +444,8 @@ def get_movie(code: str):
             "title": row[6] or extract_title(row[3], row[0]),
             "year": row[7], "genres": row[8], "country": row[9], "language": row[10],
             "rating_imdb": row[11], "duration_min": row[12], "views": row[13] or 0,
+            "trailer_video_file_id": row[14], "trailer_url": row[15], "tmdb_id": row[16],
+            "backdrop_url": row[17], "cast_names": row[18], "director": row[19], "imdb_id": row[20],
         }
     return None
 
@@ -481,23 +507,28 @@ def count_movies() -> int:
 
 # ============ SERIALLAR ============
 def add_series(code: str, poster_file_id: str, info: str, seasons_count: int, premium_level: int = 0,
-               meta: dict | None = None):
+               meta: dict | None = None, trailer_video_file_id: str = None, trailer_url: str = None):
     """premium_level: 0 - oddiy, 1 - Standart premium, 2 - VIP premium"""
     level = max(0, min(int(premium_level), 2))
     parsed = parse_info_metadata(info, code)
     if meta:
         parsed.update({k: v for k, v in meta.items() if v is not None})
+    eff_trailer_url = trailer_url if trailer_url is not None else parsed.get("trailer_url")
     conn = connect()
     cur = conn.cursor()
     cur.execute(
         "INSERT OR REPLACE INTO series "
         "(code, poster_file_id, info, seasons_count, is_premium, premium_level, "
-        "title, year, genres, country, language, rating_imdb, duration_min) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "title, year, genres, country, language, rating_imdb, duration_min, "
+        "trailer_video_file_id, trailer_url, tmdb_id, backdrop_url, cast_names, director, imdb_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             code, poster_file_id, info, seasons_count, 1 if level > 0 else 0, level,
             parsed["title"], parsed["year"], parsed["genres"], parsed["country"],
             parsed["language"], parsed["rating_imdb"], parsed["duration_min"],
+            trailer_video_file_id, eff_trailer_url,
+            parsed.get("tmdb_id"), parsed.get("backdrop_url"), parsed.get("cast_names"),
+            parsed.get("director"), parsed.get("imdb_id"),
         ),
     )
     conn.commit()
@@ -509,7 +540,8 @@ def get_series(code: str):
     cur = conn.cursor()
     cur.execute(
         "SELECT code, poster_file_id, info, seasons_count, premium_level, "
-        "title, year, genres, country, language, rating_imdb, duration_min, views "
+        "title, year, genres, country, language, rating_imdb, duration_min, views, "
+        "trailer_video_file_id, trailer_url, tmdb_id, backdrop_url, cast_names, director, imdb_id "
         "FROM series WHERE code = ?",
         (code,),
     )
@@ -522,6 +554,8 @@ def get_series(code: str):
             "title": row[5] or extract_title(row[2], row[0]),
             "year": row[6], "genres": row[7], "country": row[8], "language": row[9],
             "rating_imdb": row[10], "duration_min": row[11], "views": row[12] or 0,
+            "trailer_video_file_id": row[13], "trailer_url": row[14], "tmdb_id": row[15],
+            "backdrop_url": row[16], "cast_names": row[17], "director": row[18], "imdb_id": row[19],
         }
     return None
 
@@ -1550,8 +1584,18 @@ def get_latest_content(limit: int = 8, offset: int = 0) -> dict:
 
 # ============ KO'RISHLAR, ESLATMA VA TAHRIRLASH ============
 _ALLOWED_EDIT_FIELDS = {
-    "movie": {"info", "poster_file_id", "video_file_id", "hd_video_file_id", "title", "year", "genres", "language", "rating_imdb"},
-    "series": {"info", "poster_file_id", "title", "year", "genres", "language", "rating_imdb"},
+    "movie": {
+        "info", "poster_file_id", "video_file_id", "hd_video_file_id",
+        "trailer_video_file_id", "trailer_url",
+        "title", "year", "genres", "language", "rating_imdb",
+        "country", "duration_min", "tmdb_id", "backdrop_url", "cast_names", "director", "imdb_id",
+    },
+    "series": {
+        "info", "poster_file_id",
+        "trailer_video_file_id", "trailer_url",
+        "title", "year", "genres", "language", "rating_imdb",
+        "country", "duration_min", "tmdb_id", "backdrop_url", "cast_names", "director", "imdb_id",
+    },
 }
 
 
@@ -1605,6 +1649,65 @@ def update_content_field(kind: str, code: str, field: str, value) -> bool:
             f"language = COALESCE(?, language), rating_imdb = COALESCE(?, rating_imdb) WHERE code = ?",
             (meta["title"], meta["year"], meta["genres"], meta["language"], meta["rating_imdb"], code),
         )
+    conn.commit()
+    conn.close()
+    return updated
+
+
+def apply_tmdb_to_content(kind: str, code: str, info: str, meta: dict | None = None,
+                          poster_file_id: str | None = None) -> bool:
+    """Mavjud kino yoki serialni TMDB ma'lumotlari bilan yangilaydi (yuklangan qisqa videoni saqlab qoladi)."""
+    if kind not in ("movie", "series"):
+        return False
+    table = "movies" if kind == "movie" else "series"
+    parsed = parse_info_metadata(info, code)
+    if meta:
+        parsed.update({k: v for k, v in meta.items() if v is not None})
+    conn = connect()
+    cur = conn.cursor()
+    if poster_file_id:
+        cur.execute(
+            f"UPDATE {table} SET info = ?, poster_file_id = ?, "
+            f"title = ?, year = COALESCE(?, year), genres = COALESCE(?, genres), "
+            f"country = COALESCE(?, country), language = COALESCE(?, language), "
+            f"rating_imdb = COALESCE(?, rating_imdb), duration_min = COALESCE(?, duration_min), "
+            f"trailer_url = COALESCE(?, trailer_url), tmdb_id = COALESCE(?, tmdb_id), "
+            f"backdrop_url = COALESCE(?, backdrop_url), cast_names = COALESCE(?, cast_names), "
+            f"director = COALESCE(?, director), imdb_id = COALESCE(?, imdb_id) "
+            f"WHERE code = ?",
+            (
+                info, poster_file_id,
+                parsed["title"], parsed["year"], parsed["genres"],
+                parsed["country"], parsed["language"],
+                parsed["rating_imdb"], parsed["duration_min"],
+                parsed.get("trailer_url"), parsed.get("tmdb_id"),
+                parsed.get("backdrop_url"), parsed.get("cast_names"),
+                parsed.get("director"), parsed.get("imdb_id"),
+                code,
+            ),
+        )
+    else:
+        cur.execute(
+            f"UPDATE {table} SET info = ?, "
+            f"title = ?, year = COALESCE(?, year), genres = COALESCE(?, genres), "
+            f"country = COALESCE(?, country), language = COALESCE(?, language), "
+            f"rating_imdb = COALESCE(?, rating_imdb), duration_min = COALESCE(?, duration_min), "
+            f"trailer_url = COALESCE(?, trailer_url), tmdb_id = COALESCE(?, tmdb_id), "
+            f"backdrop_url = COALESCE(?, backdrop_url), cast_names = COALESCE(?, cast_names), "
+            f"director = COALESCE(?, director), imdb_id = COALESCE(?, imdb_id) "
+            f"WHERE code = ?",
+            (
+                info,
+                parsed["title"], parsed["year"], parsed["genres"],
+                parsed["country"], parsed["language"],
+                parsed["rating_imdb"], parsed["duration_min"],
+                parsed.get("trailer_url"), parsed.get("tmdb_id"),
+                parsed.get("backdrop_url"), parsed.get("cast_names"),
+                parsed.get("director"), parsed.get("imdb_id"),
+                code,
+            ),
+        )
+    updated = cur.rowcount > 0
     conn.commit()
     conn.close()
     return updated
@@ -1781,9 +1884,11 @@ def get_next_quiz_for_user(user_id: int) -> dict | None:
 
 
 def submit_quiz_answer(user_id: int, question_id: int, selected_index: int,
-                       reward_tokens: int = 1, streak_bonus: int = 2) -> dict | None:
+                       reward_tokens: int = 1, streak_bonus: int = 2,
+                       daily_token_cap: int | None = None) -> dict | None:
     return _quiz.submit_quiz_answer(
-        connect, add_tokens, user_id, question_id, selected_index, reward_tokens, streak_bonus
+        connect, add_tokens, user_id, question_id, selected_index,
+        reward_tokens, streak_bonus, daily_token_cap=daily_token_cap,
     )
 
 
@@ -1828,6 +1933,10 @@ def consume_daily_limit(user_id: int, kind: str, limit: int) -> tuple[bool, int]
     return _games.consume_daily_limit(connect, user_id, kind, limit)
 
 
+def get_group_cooldown_left(chat_id: int, cooldown_seconds: int) -> int:
+    return _games.get_group_cooldown_left(connect, chat_id, cooldown_seconds)
+
+
 def add_emoji_puzzle(emojis: str, options: list[str], correct_index: int,
                      movie_code: str | None = None) -> int:
     return _games.add_emoji_puzzle(connect, emojis, options, correct_index, movie_code)
@@ -1838,16 +1947,20 @@ def get_next_emoji_puzzle(user_id: int) -> dict | None:
 
 
 def submit_emoji_answer(user_id: int, puzzle_id: int, selected_index: int,
-                        reward_tokens: int = 1, xp_reward: int = 15) -> dict | None:
+                        reward_tokens: int = 1, xp_reward: int = 15,
+                        daily_token_cap: int | None = None) -> dict | None:
     return _games.submit_emoji_answer(
-        connect, add_tokens, user_id, puzzle_id, selected_index, reward_tokens, xp_reward
+        connect, add_tokens, user_id, puzzle_id, selected_index,
+        reward_tokens, xp_reward, daily_token_cap=daily_token_cap,
     )
 
 
 def open_lucky_box(user_id: int, premium_tier: int, box_limit: int,
-                   xp_reward: int = 10, rng=None) -> dict | None:
+                   xp_reward: int = 10, rng=None,
+                   daily_token_cap: int | None = None) -> dict | None:
     return _games.open_lucky_box(
-        connect, add_tokens, grant_premium, user_id, premium_tier, box_limit, xp_reward, rng=rng
+        connect, add_tokens, grant_premium, user_id, premium_tier, box_limit,
+        xp_reward, rng=rng, daily_token_cap=daily_token_cap,
     )
 
 
@@ -1868,9 +1981,14 @@ def get_duel_question(duel: dict, user_id: int) -> dict | None:
 
 
 def submit_duel_answer(code: str, user_id: int, selected_index: int,
-                       win_tokens: int = 3, xp_win: int = 40) -> dict | None:
+                       win_tokens: int = 3, xp_win: int = 40,
+                       draw_tokens: int = 1,
+                       daily_source_limit: int | None = None,
+                       daily_token_cap: int | None = None) -> dict | None:
     return _games.submit_duel_answer(
-        connect, add_tokens, code, user_id, selected_index, win_tokens, xp_win
+        connect, add_tokens, code, user_id, selected_index, win_tokens, xp_win,
+        draw_tokens=draw_tokens, daily_source_limit=daily_source_limit,
+        daily_token_cap=daily_token_cap,
     )
 
 
@@ -1879,9 +1997,13 @@ def start_group_question(chat_id: int) -> dict | None:
 
 
 def answer_group_question(chat_id: int, user_id: int, full_name: str, selected_index: int,
-                          reward_tokens: int = 1, xp_reward: int = 15) -> dict:
+                          reward_tokens: int = 1, xp_reward: int = 15,
+                          daily_source_limit: int | None = None,
+                          daily_token_cap: int | None = None) -> dict:
     return _games.answer_group_question(
-        connect, add_tokens, chat_id, user_id, full_name, selected_index, reward_tokens, xp_reward
+        connect, add_tokens, chat_id, user_id, full_name, selected_index,
+        reward_tokens, xp_reward, daily_source_limit=daily_source_limit,
+        daily_token_cap=daily_token_cap,
     )
 
 

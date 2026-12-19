@@ -215,6 +215,13 @@ async def api_item_detail(request: web.Request) -> web.Response:
         **_serialize_item(raw),
         "description": desc,
         "has_hd": bool(raw.get("hd_video_file_id")),
+        "has_trailer": bool(raw.get("trailer_video_file_id")),
+        "trailer_url": raw.get("trailer_url"),
+        "tmdb_id": raw.get("tmdb_id"),
+        "backdrop_url": raw.get("backdrop_url"),
+        "cast_names": raw.get("cast_names"),
+        "director": raw.get("director"),
+        "imdb_id": raw.get("imdb_id"),
         "is_favorite": db.is_favorite(uid, kind, code),
         "user_score": r_stats["user_score"],
         "episodes": episodes_by_season,
@@ -406,7 +413,10 @@ async def api_games_quiz(request: web.Request) -> web.Response:
             return web.json_response({"ok": False, "reason": "limit_reached", "used": used}, status=429)
 
     reward = config.PREMIUM_TOKEN_MULTIPLIER if prem else 1
-    res = db.submit_quiz_answer(uid, qid, selected, reward_tokens=reward, streak_bonus=2)
+    res = db.submit_quiz_answer(
+        uid, qid, selected, reward_tokens=reward, streak_bonus=2,
+        daily_token_cap=config.DAILY_GAME_TOKEN_CAP,
+    )
     if res is None:
         return web.json_response({"ok": False, "reason": "already_answered"}, status=400)
     xp_earned = 0
@@ -439,7 +449,10 @@ async def api_games_emoji(request: web.Request) -> web.Response:
             return web.json_response({"ok": False, "reason": "limit_reached", "used": used}, status=429)
 
     reward = config.PREMIUM_TOKEN_MULTIPLIER if prem else 1
-    res = db.submit_emoji_answer(uid, puzzle_id, selected, reward_tokens=reward, xp_reward=config.XP_PER_CORRECT)
+    res = db.submit_emoji_answer(
+        uid, puzzle_id, selected, reward_tokens=reward, xp_reward=config.XP_PER_CORRECT,
+        daily_token_cap=config.DAILY_GAME_TOKEN_CAP,
+    )
     if res is None:
         return web.json_response({"ok": False, "reason": "already_answered"}, status=400)
     return web.json_response({
@@ -455,7 +468,10 @@ async def api_games_box(request: web.Request) -> web.Response:
     uid = user["user_id"]
     tier = db.get_premium_tier(uid)
     limit = _box_limit(uid)
-    res = db.open_lucky_box(uid, tier, limit, xp_reward=config.XP_PER_BOX)
+    res = db.open_lucky_box(
+        uid, tier, limit, xp_reward=config.XP_PER_BOX,
+        daily_token_cap=config.DAILY_GAME_TOKEN_CAP,
+    )
     if res is None:
         return web.json_response({"ok": False, "reason": "limit_reached"}, status=429)
     return web.json_response({

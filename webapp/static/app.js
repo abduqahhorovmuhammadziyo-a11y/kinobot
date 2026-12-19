@@ -177,8 +177,11 @@ async function openDetail(kind, code) {
         </div>
       </div>
       <p class="muted" style="margin-bottom:12px">${esc(it.description)}</p>
-      <div class="row-between" style="gap:8px; margin-bottom:12px">
+      ${it.director ? `<p class="muted" style="margin-bottom:6px">🎥 <b>${it.kind === "series" ? "Yaratuvchi" : "Rejissyor"}:</b> ${esc(it.director)}</p>` : ""}
+      ${it.cast_names ? `<p class="muted" style="margin-bottom:10px">👥 <b>Rollarda:</b> ${esc(it.cast_names)}</p>` : ""}
+      <div class="row-between" style="gap:8px; margin-bottom:12px; flex-wrap:wrap">
         <button class="btn btn-gold" id="watch-in-bot-btn">▶️ Botda tomosha qilish</button>
+        ${(it.has_trailer || it.trailer_url) ? `<button class="btn btn-blue" id="trailer-btn">🎞 Qisqa video / Treyler</button>` : ""}
         <button class="btn" id="fav-toggle-btn" style="max-width:120px">${it.is_favorite ? "💔 Olish" : "❤️ Sevimli"}</button>
         ${shareBtnHtml}
       </div>
@@ -197,6 +200,17 @@ async function openDetail(kind, code) {
     `;
 
     document.getElementById("watch-in-bot-btn").onclick = () => openBotDeepLink(it.code);
+    const trBtn = document.getElementById("trailer-btn");
+    if (trBtn) {
+      trBtn.onclick = () => {
+        if (it.has_trailer) {
+          openBotDeepLink("tr_" + it.code);
+        } else if (it.trailer_url) {
+          if (tg && tg.openLink) tg.openLink(it.trailer_url);
+          else window.open(it.trailer_url, "_blank");
+        }
+      };
+    }
     if (botUser) {
       document.getElementById("share-item-btn").onclick = () => {
         const link = `https://t.me/${botUser}?start=${encodeURIComponent(it.code)}`;

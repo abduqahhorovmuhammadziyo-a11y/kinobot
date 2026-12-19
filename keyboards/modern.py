@@ -109,6 +109,21 @@ def _reviews_button(kind: str, code: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, callback_data=f"rev_list:{kind}:{code}")
 
 
+def trailer_buttons(item: dict, kind: str) -> list[InlineKeyboardButton]:
+    """Qisqa video (Telegram) va/yoki TMDB YouTube treyler tugmalarini qaytaradi."""
+    btns: list[InlineKeyboardButton] = []
+    if item.get("trailer_video_file_id"):
+        btns.append(InlineKeyboardButton(
+            text="🎞 Qisqa video",
+            callback_data=f"trailer:{kind}:{item['code']}",
+        ))
+    t_url = (item.get("trailer_url") or "").strip()
+    if t_url.startswith(("https://", "http://")):
+        label = "▶️ Treyler (YouTube)" if "youtu" in t_url.lower() else "▶️ Treyler"
+        btns.append(InlineKeyboardButton(text=label, url=t_url))
+    return btns
+
+
 def movie_keyboard(movie: dict, user_id: int | None = None,
                    bot_username: str | None = None) -> InlineKeyboardMarkup:
     code = movie["code"]
@@ -117,6 +132,9 @@ def movie_keyboard(movie: dict, user_id: int | None = None,
     else:
         hd_btn = InlineKeyboardButton(text="🚫 1080p holati yo'q", callback_data="hd_none")
     rows = [[hd_btn]]
+    t_btns = trailer_buttons(movie, "movie")
+    if t_btns:
+        rows.append(t_btns)
     if user_id is not None:
         rows.append([_rate_button("movie", code), _fav_button(user_id, "movie", code)])
     extra_row = [
@@ -131,8 +149,13 @@ def movie_keyboard(movie: dict, user_id: int | None = None,
 
 
 def seasons_keyboard(code: str, seasons_count: int, user_id: int | None = None,
-                     bot_username: str | None = None, title: str = "") -> InlineKeyboardMarkup:
+                     bot_username: str | None = None, title: str = "",
+                     series: dict | None = None) -> InlineKeyboardMarkup:
     rows = []
+    if series:
+        t_btns = trailer_buttons(series, "series")
+        if t_btns:
+            rows.append(t_btns)
     if user_id is not None:
         last = get_last_watched_for_series(user_id, code)
         if last:

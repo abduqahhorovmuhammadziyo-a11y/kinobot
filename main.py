@@ -57,7 +57,7 @@ from db import (
     record_sponsor_join_request, has_sponsor_join_request,
     get_episode, search_content, get_latest_content, get_random_content,
     is_favorite, toggle_favorite, get_favorites, strip_html,
-    increment_views, get_top_content, update_content_field,
+    increment_views, get_top_content, update_content_field, apply_tmdb_to_content,
     get_expiring_premium_users, mark_premium_reminded, extract_title,
     record_watch, get_rating_stats, get_content_subscribers,
     record_stars_payment,
@@ -65,11 +65,18 @@ from db import (
 from keyboards.modern import (
     BTN_MENU_HOME, BTN_MENU_CATALOG, BTN_MENU_SEARCH, BTN_MENU_PROFILE, BTN_MENU_PREMIUM,
     compact_user_reply_panel, dashboard_keyboard, movie_keyboard,
-    seasons_keyboard, episodes_keyboard, episode_player_keyboard,
+    seasons_keyboard, episodes_keyboard, episode_player_keyboard, trailer_buttons,
 )
 from services.metadata import format_card_badges
 from services.hooks import hooks
-from services.tmdb import search_tmdb, download_poster
+from services.tmdb import (
+    search_tmdb,
+    search_tmdb_candidates,
+    fetch_tmdb_details,
+    download_poster,
+    extract_meta_dict,
+    validate_trailer_url,
+)
 from services.ui import dashboard_text
 from handlers.modern import router as modern_router
 from handlers.quiz import router as quiz_router, BTN_QUIZ_ADMIN
@@ -156,6 +163,7 @@ class AddMovie(StatesGroup):
     waiting_hd = State()
     waiting_poster = State()
     waiting_info = State()
+    waiting_trailer = State()
     waiting_premium = State()
 
 
@@ -169,6 +177,7 @@ class AddSeries(StatesGroup):
     waiting_episode_video = State()
     waiting_poster = State()
     waiting_info = State()
+    waiting_trailer = State()
     waiting_premium = State()
 
 
@@ -273,6 +282,7 @@ class EditContent(StatesGroup):
 
 class TmdbLookup(StatesGroup):
     waiting_query = State()
+    waiting_pick = State()
     waiting_confirm = State()
 
 
@@ -331,7 +341,7 @@ PREMIUM_BENEFITS = (
     "• 🎬 Barcha oddiy va eksklyuziv Premium kinolar\n"
     "• 🎞 1080p (Full HD) sifatda tomosha qilish\n"
     "• 📤 Barcha kinolarni uzatish (forward) va saqlash\n"
-    f"• 🎮 Cheksiz Kino-O'yinlar, {PREMIUM_TOKEN_MULTIPLIER}x token va kuniga 3 ta Sirli Quti\n"
+    "• 🎮 Cheksiz Kino-O'yinlar (XP uchun), kunlik token limiti va kuniga 2 ta Sirli Quti\n"
     "• ⭐ Ustuvor VIP kino buyurtma\n"
     "• 🚫 Majburiy obuna va reklamasiz foydalanish"
 )
@@ -428,6 +438,10 @@ async def send_premium_offer(chat_id: int, user_id: int, locked: bool = False, n
         )
 
     kb = tiers_keyboard(current)
+    if locked and item and kind:
+        t_btns = trailer_buttons(item, kind)
+        if t_btns:
+            kb = InlineKeyboardMarkup(inline_keyboard=[t_btns] + kb.inline_keyboard)
     if locked and item and item.get("poster_file_id"):
         try:
             await bot.send_photo(chat_id, item["poster_file_id"], caption=text[:1024],
@@ -665,7 +679,7 @@ async def send_series_card(chat_id: int, code: str, user_id: int = None):
         return
     kb = seasons_keyboard(
         code, series["seasons_count"], user_id=user_id,
-        bot_username=BOT_USERNAME, title=series["title"],
+        bot_username=BOT_USERNAME, title=series["title"], series=series,
     )
     caption = _caption_with_badges(series, "series")
     if series["poster_file_id"]:
@@ -743,6 +757,11 @@ async def start_deep_link(message: Message, command: CommandObject):
         duel_code = args[5:].strip()
         await open_duel_for_user(message, message.from_user.id, duel_code)
         return
+    if args.startswith("tr_"):
+        add_user(message.from_user.id)
+        tr_code = args[3:].strip()
+        await send_trailer_by_code(message.chat.id, tr_code)
+        return
     if args == "premium":
         add_user(message.from_user.id)
         await send_premium_offer(message.chat.id, message.from_user.id)
@@ -753,9 +772,14 @@ async def start_deep_link(message: Message, command: CommandObject):
     await deliver_content_private(message.chat.id, command.args, message.from_user.id)
 
 
-def announce_choice_keyboard(content_type: str, code: str) -> InlineKeyboardMarkup:
+def _has_any_trailer(item: dict | None) -> bool:
+    return bool(item and (item.get("trailer_video_file_id") or item.get("trailer_url")))
+
+
+def announce_choice_keyboard(content_type: str, code: str, has_trailer: bool = False) -> InlineKeyboardMarkup:
+    video_label = "🎥 Saqlangan qisqa video bilan" if has_trailer else "🎥 Video bilan"
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🎥 Video bilan", callback_data=f"announce_video:{content_type}:{code}")],
+        [InlineKeyboardButton(text=video_label, callback_data=f"announce_video:{content_type}:{code}")],
         [InlineKeyboardButton(text="🖼 Rasm bilan", callback_data=f"announce_photo:{content_type}:{code}")],
         [InlineKeyboardButton(text="🚫 Reklama qilinmasin", callback_data="announce_skip")],
     ])
@@ -2398,16 +2422,97 @@ async def get_content_by_code_group(message: Message):
     info = premium_label(item) + item["info"]
     deep_link = f"https://t.me/{BOT_USERNAME}?start={code}"
     share_url = f"https://t.me/share/url?url={deep_link}&text=🎬 {code}-kodli kontentni ko'ring!"
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    kb_rows = [
         [InlineKeyboardButton(text="🎬 Botda tomosha qilish", url=deep_link)],
-        [InlineKeyboardButton(text="📤 Ulashish", url=share_url)]
-    ])
+        [InlineKeyboardButton(text="📤 Ulashish", url=share_url)],
+    ]
+    if _has_any_trailer(item):
+        if item.get("trailer_video_file_id"):
+            kb_rows.insert(1, [InlineKeyboardButton(
+                text="🎞 Qisqa video (treyler)",
+                url=f"https://t.me/{BOT_USERNAME}?start=tr_{code}",
+            )])
+        elif item.get("trailer_url"):
+            kb_rows.insert(1, [InlineKeyboardButton(
+                text="▶️ Treyler (YouTube)",
+                url=item["trailer_url"],
+            )])
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
     # Guruhda kartochka himoyasiz: hamma uzata (forward) oladi va ulasha oladi
     if poster:
         await message.answer_photo(photo=poster, caption=info, parse_mode="HTML", reply_markup=kb,
                                    protect_content=False)
     else:
         await message.answer(info, parse_mode="HTML", reply_markup=kb, protect_content=False)
+
+
+async def send_trailer_for_item(chat_id: int, kind: str, code: str):
+    """Kino yoki serialning qisqa videosi (yoki TMDB treyler havolasi)ni yuboradi."""
+    item = get_movie(code) if kind == "movie" else get_series(code)
+    if not item:
+        await bot.send_message(chat_id, "❌ Bunday kodli kino yoki serial topilmadi.")
+        return
+    title = escape(item.get("title") or f"Kod #{code}")
+    watch_label = "🎬 To'liq kinoni ko'rish" if kind == "movie" else "📺 Serialni ochish"
+    rows = [[InlineKeyboardButton(text=watch_label, callback_data=f"pick:{code}")]]
+    t_url = (item.get("trailer_url") or "").strip()
+    if t_url.startswith(("https://", "http://")):
+        lbl = "▶️ YouTube treyler" if "youtu" in t_url.lower() else "▶️ Treyler havola"
+        rows.append([InlineKeyboardButton(text=lbl, url=t_url)])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+
+    trailer_vid = item.get("trailer_video_file_id")
+    if trailer_vid:
+        caption = f"🎞 <b>{title}</b> — qisqa video (treyler)\n🔢 Kod: <code>{escape(code)}</code>"
+        try:
+            await bot.send_video(
+                chat_id=chat_id,
+                video=trailer_vid,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=kb,
+                protect_content=False,
+            )
+            return
+        except Exception as e:
+            print(f"Treyler yuborishda xato: {e}")
+
+    if t_url.startswith(("https://", "http://")):
+        await bot.send_message(
+            chat_id,
+            f"▶️ <b>{title}</b> — treyler:\n{escape(t_url)}",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+        return
+    await bot.send_message(chat_id, "🚫 Bu kontent uchun qisqa video (treyler) hozircha mavjud emas.")
+
+
+async def send_trailer_by_code(chat_id: int, code: str):
+    movie = get_movie(code)
+    if movie:
+        await send_trailer_for_item(chat_id, "movie", code)
+        return
+    series = get_series(code)
+    if series:
+        await send_trailer_for_item(chat_id, "series", code)
+        return
+    await bot.send_message(chat_id, "❌ Bunday kodli kino yoki serial topilmadi.")
+
+
+@dp.callback_query(F.data.startswith("trailer:"))
+async def trailer_callback(callback: CallbackQuery):
+    parts = callback.data.split(":", 2)
+    if len(parts) != 3:
+        await callback.answer()
+        return
+    _, kind, code = parts
+    item = get_movie(code) if kind == "movie" else get_series(code)
+    if not item or not _has_any_trailer(item):
+        await callback.answer("🚫 Qisqa video (treyler) mavjud emas.", show_alert=True)
+        return
+    await callback.answer("🎞 Qisqa video yuborilmoqda...")
+    await send_trailer_for_item(callback.message.chat.id, kind, code)
 
 
 @dp.callback_query(F.data == "hd_none")
@@ -2491,7 +2596,7 @@ async def toggle_favorite_callback(callback: CallbackQuery):
         movie_keyboard(item, user_id=user_id, bot_username=BOT_USERNAME)
         if kind == "movie"
         else seasons_keyboard(code, item["seasons_count"], user_id=user_id,
-                              bot_username=BOT_USERNAME, title=item.get("title", ""))
+                              bot_username=BOT_USERNAME, title=item.get("title", ""), series=item)
     )
     try:
         await callback.message.edit_reply_markup(reply_markup=kb)
@@ -2544,7 +2649,7 @@ async def season_back_callback(callback: CallbackQuery):
         await callback.message.edit_reply_markup(
             reply_markup=seasons_keyboard(
                 code, series["seasons_count"], user_id=callback.from_user.id,
-                bot_username=BOT_USERNAME, title=series.get("title", ""),
+                bot_username=BOT_USERNAME, title=series.get("title", ""), series=series,
             )
         )
     except Exception:
@@ -2729,10 +2834,53 @@ MOVIE_INFO_PROMPT = (
 )
 
 
+TRAILER_PROMPT_TEXT = (
+    "🎞 <b>Qisqa video (treyler / tizer)</b>\n\n"
+    "Bu kinoning qisqa videosini yuborishingiz mumkin — u foydalanuvchilar uchun "
+    "«🎞 Qisqa video» tugmasi ostida va kanal e'lonida avtomatik ishlatiladi.\n\n"
+    "• Qisqa videoni yuboring\n"
+    "• Yoki treyler havolasini (YouTube/HTTP) yozing\n"
+    "• Kerak bo'lmasa — «⏭ O'tkazib yuborish» ni bosing"
+)
+
+
+async def ask_trailer_step(chat_id: int, state: FSMContext, kind: str = "movie"):
+    data = await state.get_data()
+    t_url = (data.get("trailer_url") or (data.get("tmdb_meta") or {}).get("trailer_url") or "").strip()
+    extra = f"\n\n✅ TMDB treyler topildi: <code>{escape(t_url)}</code>" if t_url else ""
+    label = "serial" if kind == "series" else "kino"
+    text = TRAILER_PROMPT_TEXT.replace("kinoning", f"{label}ning") + extra
+    rows = []
+    if t_url.startswith(("https://", "http://")):
+        rows.append([InlineKeyboardButton(text="▶️ TMDB treylerni ko'rish", url=t_url)])
+    rows.append([InlineKeyboardButton(text="⏭ O'tkazib yuborish", callback_data=f"trailer_skip:{kind}")])
+    await state.set_state(AddSeries.waiting_trailer if kind == "series" else AddMovie.waiting_trailer)
+    await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
 async def ask_movie_poster(chat_id: int, state: FSMContext):
-    """Poster bosqichi: video ustidagi rasm bo'lsa, uni avtomatik poster qilib taklif qiladi."""
+    """Poster + ma'lumot bosqichi: TMDB ulangan bo'lsa, darhol TMDB nomi/ID so'raladi."""
     data = await state.get_data()
     auto = data.get("auto_poster_id")
+    if TMDB_API_KEY:
+        await state.update_data(tmdb_kind="movie", tmdb_mode="add", tmdb_candidates=[])
+        await state.set_state(TmdbLookup.waiting_query)
+        rows = []
+        if auto:
+            rows.append([InlineKeyboardButton(text="✅ Video ustidagi rasmni olish", callback_data="poster_auto")])
+        rows.append([InlineKeyboardButton(text="📷 Qo'lda rasm yuborish", callback_data="tmdb_manual")])
+        await bot.send_message(
+            chat_id,
+            "🤖 <b>TMDB Avto-to'ldirish</b>\n\n"
+            "Kino <b>nomini</b> (masalan: <code>Interstellar</code> yoki <code>Avatar 2009</code>), "
+            "<b>TMDB ID</b> sini yoki <b>havolasini</b> yozing — poster, barcha ma'lumotlar "
+            "va treyler avtomatik olinadi!\n\n"
+            "📷 Yoki to'g'ridan-to'g'ri poster rasmini yuboring.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+
     await state.set_state(AddMovie.waiting_poster)
     if auto:
         try:
@@ -2766,12 +2914,53 @@ async def ask_movie_poster(chat_id: int, state: FSMContext):
     )
 
 
-@dp.callback_query(F.data == "poster_auto", AddMovie.waiting_poster)
+async def ask_series_poster(chat_id: int, state: FSMContext):
+    """Serial uchun poster + ma'lumot bosqichi (TMDB ulangan bo'lsa darhol qidiruv)."""
+    if TMDB_API_KEY:
+        await state.update_data(tmdb_kind="series", tmdb_mode="add", tmdb_candidates=[])
+        await state.set_state(TmdbLookup.waiting_query)
+        await bot.send_message(
+            chat_id,
+            "✅ Barcha mavsumlar yuklandi!\n\n"
+            "🤖 <b>TMDB Avto-to'ldirish</b>\n\n"
+            "Serial <b>nomini</b> (masalan: <code>Dark</code> yoki <code>Breaking Bad</code>), "
+            "<b>TMDB ID</b> sini yoki <b>havolasini</b> yozing — poster, barcha ma'lumotlar "
+            "va treyler avtomatik olinadi!\n\n"
+            "📷 Yoki to'g'ridan-to'g'ri poster rasmini yuboring.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="📷 Qo'lda rasm yuborish", callback_data="tmdb_manual")],
+            ]),
+        )
+        return
+    await bot.send_message(
+        chat_id,
+        "✅ Barcha mavsumlar yuklandi!\n\n🖼 Endi serial posterini (fon rasmini) yuboring:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🤖 TMDB dan avto-to'ldirish", callback_data="tmdb_fill:series")],
+        ]),
+    )
+    await state.set_state(AddSeries.waiting_poster)
+
+
+@dp.callback_query(F.data == "poster_auto", StateFilter(AddMovie.waiting_poster, TmdbLookup.waiting_query))
 async def add_movie_poster_auto(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         return
     data = await state.get_data()
     photo_id = data.get("auto_poster_photo_id")
+    if not photo_id and data.get("auto_poster_id"):
+        try:
+            buf = io.BytesIO()
+            await bot.download(data["auto_poster_id"], destination=buf)
+            sent = await bot.send_photo(
+                callback.message.chat.id,
+                BufferedInputFile(buf.getvalue(), filename="poster.jpg"),
+                caption="✅ Video ustidagi rasm poster sifatida tanlandi.",
+            )
+            photo_id = sent.photo[-1].file_id
+        except Exception as e:
+            print(f"Video rasmini yuklab bo'lmadi: {e}")
     if not photo_id:
         await callback.answer("❌ Poster topilmadi. Rasm yuboring.", show_alert=True)
         return
@@ -2802,12 +2991,56 @@ async def add_movie_poster_wrong(message: Message):
 
 @dp.message(AddMovie.waiting_info)
 async def add_movie_info(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("⚠️ Iltimos, kino haqida matn yuboring.")
+        return
     await state.update_data(info=message.text)
+    await ask_trailer_step(message.chat.id, state, kind="movie")
+
+
+@dp.message(AddMovie.waiting_trailer, F.video)
+async def add_movie_trailer_video(message: Message, state: FSMContext):
+    try:
+        sent = await bot.send_video(chat_id=MOVIE_STORAGE_CHANNEL_ID, video=message.video.file_id)
+        trailer_file_id = sent.video.file_id
+    except Exception as e:
+        await message.answer(f"⚠️ Qisqa videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
+        return
+    await state.update_data(trailer_video_file_id=trailer_file_id)
     await message.answer(
-        "💎 Bu kino qaysi turda bo'lsin?",
+        "✅ Qisqa video (treyler) qabul qilindi!\n\n💎 Bu kino qaysi turda bo'lsin?",
         reply_markup=content_level_keyboard("movie_lvl")
     )
     await state.set_state(AddMovie.waiting_premium)
+
+
+@dp.message(AddMovie.waiting_trailer)
+async def add_movie_trailer_text(message: Message, state: FSMContext):
+    url = validate_trailer_url(message.text or "")
+    if not url:
+        await message.answer(
+            "⚠️ Iltimos, qisqa video fayl yuboring, http/https treyler havolasini yozing "
+            "yoki «⏭ O'tkazib yuborish» tugmasini bosing."
+        )
+        return
+    await state.update_data(trailer_url=url)
+    await message.answer(
+        "✅ Treyler havola saqlandi!\n\n💎 Bu kino qaysi turda bo'lsin?",
+        reply_markup=content_level_keyboard("movie_lvl")
+    )
+    await state.set_state(AddMovie.waiting_premium)
+
+
+@dp.callback_query(F.data == "trailer_skip:movie", AddMovie.waiting_trailer)
+async def add_movie_trailer_skip(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await state.set_state(AddMovie.waiting_premium)
+    await callback.message.edit_text(
+        "💎 Bu kino qaysi turda bo'lsin?",
+        reply_markup=content_level_keyboard("movie_lvl")
+    )
+    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("movie_lvl:"), AddMovie.waiting_premium)
@@ -2818,15 +3051,22 @@ async def add_movie_save(callback: CallbackQuery, state: FSMContext):
     if level not in CONTENT_LEVEL_NAMES:
         return
     data = await state.get_data()
-    add_movie(data["code"], data["poster_file_id"], data["video_file_id"], data["info"], level,
-              data.get("hd_video_file_id"), meta=data.get("tmdb_meta"))
+    t_vid = data.get("trailer_video_file_id")
+    t_url = data.get("trailer_url") or (data.get("tmdb_meta") or {}).get("trailer_url")
+    add_movie(
+        data["code"], data["poster_file_id"], data["video_file_id"], data["info"], level,
+        data.get("hd_video_file_id"), meta=data.get("tmdb_meta"),
+        trailer_video_file_id=t_vid, trailer_url=t_url,
+    )
     await state.clear()
     await callback.message.edit_text(
         f"✅ Kino muvaffaqiyatli saqlandi! ({CONTENT_LEVEL_NAMES[level]})\n\n🔢 Kod: <b>{data['code']}</b>",
         parse_mode="HTML"
     )
-    await callback.message.answer("📢 Kanalga qanday e'lon qilaylik?",
-                                  reply_markup=announce_choice_keyboard("movie", data["code"]))
+    await callback.message.answer(
+        "📢 Kanalga qanday e'lon qilaylik?",
+        reply_markup=announce_choice_keyboard("movie", data["code"], has_trailer=bool(t_vid))
+    )
     await callback.answer()
 
 
@@ -2836,6 +3076,72 @@ async def add_movie_premium_wrong(message: Message):
 
 
 # ============ ADMIN: TMDB AVTO-TO'LDIRISH ============
+def _tmdb_candidates_keyboard(candidates: list[dict], mode: str = "add") -> InlineKeyboardMarkup:
+    rows = []
+    for c in candidates:
+        yr = f" ({c['year']})" if c.get("year") else ""
+        rt = f" ⭐{c['rating']}" if c.get("rating") else ""
+        label = f"🎬 {c['title']}{yr}{rt}"[:60]
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"tmdb_pick:{c['id']}")])
+    bottom = [InlineKeyboardButton(text="🔄 Boshqa nom", callback_data="tmdb_retry")]
+    if mode == "edit":
+        bottom.append(InlineKeyboardButton(text="❌ Bekor qilish", callback_data="tmdb_manual"))
+    else:
+        bottom.append(InlineKeyboardButton(text="✍️ Qo'lda", callback_data="tmdb_manual"))
+    rows.append(bottom)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _show_tmdb_preview(target_msg: Message, state: FSMContext, result: dict,
+                             kind: str, mode: str = "add", has_list: bool = False):
+    poster_bytes = await download_poster(result.get("poster_url"))
+    meta = extract_meta_dict(result)
+    t_url = (result.get("trailer_url") or "").strip()
+
+    apply_label = "✅ Shu ma'lumot bilan yangilash" if mode == "edit" else "✅ Hammasini ishlatish"
+    rows = [[InlineKeyboardButton(text=apply_label, callback_data="tmdb_apply")]]
+    if mode == "add":
+        rows.append([InlineKeyboardButton(text="🖼 Faqat posterni olish", callback_data="tmdb_poster_only")])
+    if t_url.startswith(("https://", "http://")):
+        rows.append([InlineKeyboardButton(text="▶️ Treyler (YouTube)", url=t_url)])
+    nav_row = []
+    if has_list:
+        nav_row.append(InlineKeyboardButton(text="🔙 Ro'yxatga", callback_data="tmdb_back_list"))
+    nav_row.append(InlineKeyboardButton(text="🔄 Boshqa nom", callback_data="tmdb_retry"))
+    nav_row.append(InlineKeyboardButton(
+        text="❌ Bekor" if mode == "edit" else "✍️ Qo'lda",
+        callback_data="tmdb_manual",
+    ))
+    rows.append(nav_row)
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+
+    caption = result["info"]
+    if t_url:
+        note = "\n\n🎞 <i>YouTube treyler topildi!</i>"
+        if len(caption) + len(note) <= 1020:
+            caption += note
+
+    preview_poster_id = None
+    if poster_bytes:
+        sent = await target_msg.answer_photo(
+            BufferedInputFile(poster_bytes, filename="tmdb_poster.jpg"),
+            caption=caption[:1024],
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+        preview_poster_id = sent.photo[-1].file_id
+    else:
+        await target_msg.answer(caption, parse_mode="HTML", reply_markup=kb)
+
+    await state.update_data(
+        tmdb_preview_poster_id=preview_poster_id,
+        tmdb_preview_info=result["info"],
+        tmdb_preview_meta=meta,
+        tmdb_kind=kind,
+    )
+    await state.set_state(TmdbLookup.waiting_confirm)
+
+
 @dp.callback_query(F.data.startswith("tmdb_fill:"), StateFilter(AddMovie.waiting_poster, AddSeries.waiting_poster))
 async def tmdb_fill_start(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
@@ -2847,12 +3153,13 @@ async def tmdb_fill_start(callback: CallbackQuery, state: FSMContext):
         )
         return
     kind = callback.data.split(":", 1)[1]
-    await state.update_data(tmdb_kind=kind)
+    await state.update_data(tmdb_kind=kind, tmdb_mode="add", tmdb_candidates=[])
     await state.set_state(TmdbLookup.waiting_query)
     await callback.answer()
     await callback.message.answer(
         "🤖 <b>TMDB Avto-to'ldirish</b>\n\n"
-        "Kino/serial nomini (masalan: <code>Interstellar</code>) yoki TMDB ID sini yozing.\n"
+        "Kino/serial nomini (masalan: <code>Interstellar</code> yoki <code>Avatar 2009</code>), "
+        "TMDB ID sini yoki havolasini yozing.\n"
         "Qo'lda davom etish uchun pastdagi tugmani bosing 👇",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -2861,15 +3168,38 @@ async def tmdb_fill_start(callback: CallbackQuery, state: FSMContext):
     )
 
 
-@dp.callback_query(F.data == "tmdb_manual", StateFilter(TmdbLookup.waiting_query, TmdbLookup.waiting_confirm))
+@dp.callback_query(
+    F.data == "tmdb_manual",
+    StateFilter(TmdbLookup.waiting_query, TmdbLookup.waiting_pick, TmdbLookup.waiting_confirm),
+)
 async def tmdb_back_manual(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         return
     data = await state.get_data()
+    if data.get("tmdb_mode") == "edit":
+        await state.clear()
+        await callback.answer()
+        await callback.message.answer("🚫 TMDB yangilash bekor qilindi.")
+        return
     kind = data.get("tmdb_kind", "movie")
     await state.set_state(AddSeries.waiting_poster if kind == "series" else AddMovie.waiting_poster)
     await callback.answer()
     await callback.message.answer("🖼 Posterni (fon rasmini) qo'lda yuboring:")
+
+
+@dp.message(TmdbLookup.waiting_query, F.photo)
+async def tmdb_query_photo_fallback(message: Message, state: FSMContext):
+    """TMDB qidiruv bosqichida admin to'g'ridan-to'g'ri rasm yuborsa — qo'lda poster sifatida qabul qilinadi."""
+    if not is_admin(message.from_user.id):
+        return
+    data = await state.get_data()
+    if data.get("tmdb_mode") == "edit":
+        await message.answer("⚠️ Iltimos, kino/serial nomini yoki TMDB ID sini yozing.")
+        return
+    kind = data.get("tmdb_kind", "movie")
+    await state.update_data(poster_file_id=message.photo[-1].file_id)
+    await state.set_state(AddSeries.waiting_info if kind == "series" else AddMovie.waiting_info)
+    await message.answer(MOVIE_INFO_PROMPT)
 
 
 @dp.message(TmdbLookup.waiting_query)
@@ -2882,69 +3212,114 @@ async def tmdb_query_receive(message: Message, state: FSMContext):
         await message.answer("🔄 Bekor qilindi.")
         return
     if not query:
-        await message.answer("⚠️ Kino nomini yoki TMDB ID sini yozing.")
+        await message.answer("⚠️ Kino nomini, TMDB ID sini yoki havolasini yozing.")
         return
     data = await state.get_data()
     kind = data.get("tmdb_kind", "movie")
+    mode = data.get("tmdb_mode", "add")
     wait_msg = await message.answer("🔎 TMDB dan qidirilmoqda...")
     try:
-        result = await search_tmdb(query, kind=kind)
+        candidates = await search_tmdb_candidates(query, kind=kind, limit=6)
     except Exception as e:
-        await wait_msg.edit_text(f"⚠️ TMDB so'rovida xato: {e}\nQayta nom yozing yoki «Qo'lda kiritish»ni bosing.")
+        await wait_msg.edit_text(f"⚠️ TMDB so'rovida xato: {e}\nQayta nom yozing yoki «Qo'lda»ni bosing.")
         return
-    if not result:
+    if not candidates:
         await wait_msg.edit_text(
-            "❌ TMDB da topilmadi. Boshqa nom bilan urinib ko'ring:",
+            "❌ TMDB da topilmadi. Boshqa nom (yoki inglizcha nomi + yili) bilan urinib ko'ring:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="✍️ Qo'lda kiritish", callback_data="tmdb_manual")],
+                [InlineKeyboardButton(
+                    text="❌ Bekor qilish" if mode == "edit" else "✍️ Qo'lda kiritish",
+                    callback_data="tmdb_manual",
+                )],
             ]),
         )
         return
 
-    poster_bytes = await download_poster(result.get("poster_url"))
-    meta = {
-        "title": result["title"],
-        "year": result["year"],
-        "genres": result["genres"],
-        "country": result["country"],
-        "language": result["language"],
-        "rating_imdb": result["rating_imdb"],
-        "duration_min": result["duration_min"],
-    }
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Shu ma'lumotni ishlatish", callback_data="tmdb_apply")],
-        [InlineKeyboardButton(text="🖼 Faqat posterni olish", callback_data="tmdb_poster_only")],
-        [
-            InlineKeyboardButton(text="🔄 Boshqa nom", callback_data="tmdb_retry"),
-            InlineKeyboardButton(text="✍️ Qo'lda", callback_data="tmdb_manual"),
-        ],
-    ])
+    if len(candidates) == 1 or candidates[0].get("direct"):
+        first = candidates[0]
+        eff_kind = first.get("kind", kind)
+        result = first.get("details")
+        if not result:
+            try:
+                result = await fetch_tmdb_details(first["id"], kind=eff_kind)
+            except Exception as e:
+                await wait_msg.edit_text(f"⚠️ TMDB tafsilotlarini olishda xato: {e}")
+                return
+        if not result:
+            await wait_msg.edit_text("❌ Tafsilotlar topilmadi. Boshqa nom bilan urinib ko'ring.")
+            return
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        await state.update_data(tmdb_candidates=[])
+        await _show_tmdb_preview(message, state, result, kind=eff_kind, mode=mode, has_list=False)
+        return
+
+    await state.update_data(tmdb_candidates=candidates)
+    await state.set_state(TmdbLookup.waiting_pick)
+    await wait_msg.edit_text(
+        f"🔎 <b>«{escape(query)}»</b> bo'yicha {len(candidates)} ta natija topildi.\n\nKeraklisini tanlang:",
+        parse_mode="HTML",
+        reply_markup=_tmdb_candidates_keyboard(candidates, mode=mode),
+    )
+
+
+@dp.callback_query(F.data.startswith("tmdb_pick:"), TmdbLookup.waiting_pick)
+async def tmdb_pick_callback(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        tmdb_id = int(callback.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+    data = await state.get_data()
+    kind = data.get("tmdb_kind", "movie")
+    mode = data.get("tmdb_mode", "add")
+    candidates = data.get("tmdb_candidates") or []
+    for c in candidates:
+        if c.get("id") == tmdb_id and c.get("kind"):
+            kind = c["kind"]
+            break
+    await callback.answer("📥 Ma'lumotlar yuklanmoqda...")
+    wait_msg = await callback.message.answer("⏳ TMDB dan poster va ma'lumotlar yuklanmoqda...")
+    try:
+        result = await fetch_tmdb_details(tmdb_id, kind=kind)
+    except Exception as e:
+        await wait_msg.edit_text(f"⚠️ TMDB so'rovida xato: {e}")
+        return
+    if not result:
+        await wait_msg.edit_text("❌ Ma'lumotlarni yuklab bo'lmadi.")
+        return
     try:
         await wait_msg.delete()
     except Exception:
         pass
+    await _show_tmdb_preview(callback.message, state, result, kind=kind, mode=mode, has_list=len(candidates) > 1)
 
-    preview_poster_id = None
-    if poster_bytes:
-        sent = await message.answer_photo(
-            BufferedInputFile(poster_bytes, filename="tmdb_poster.jpg"),
-            caption=result["info"][:1024],
-            parse_mode="HTML",
-            reply_markup=kb,
-        )
-        preview_poster_id = sent.photo[-1].file_id
-    else:
-        await message.answer(result["info"], parse_mode="HTML", reply_markup=kb)
 
-    await state.update_data(
-        tmdb_preview_poster_id=preview_poster_id,
-        tmdb_preview_info=result["info"],
-        tmdb_preview_meta=meta,
+@dp.callback_query(F.data == "tmdb_back_list", TmdbLookup.waiting_confirm)
+async def tmdb_back_list_callback(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    data = await state.get_data()
+    candidates = data.get("tmdb_candidates") or []
+    mode = data.get("tmdb_mode", "add")
+    if not candidates:
+        await state.set_state(TmdbLookup.waiting_query)
+        await callback.answer()
+        await callback.message.answer("🔎 Qayta qidirish uchun kino/serial nomini yozing:")
+        return
+    await state.set_state(TmdbLookup.waiting_pick)
+    await callback.answer()
+    await callback.message.answer(
+        "🔎 Natijalardan keraklisini tanlang:",
+        reply_markup=_tmdb_candidates_keyboard(candidates, mode=mode),
     )
-    await state.set_state(TmdbLookup.waiting_confirm)
 
 
-@dp.callback_query(F.data == "tmdb_retry", TmdbLookup.waiting_confirm)
+@dp.callback_query(F.data == "tmdb_retry", StateFilter(TmdbLookup.waiting_pick, TmdbLookup.waiting_confirm))
 async def tmdb_retry_callback(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         return
@@ -2963,7 +3338,12 @@ async def tmdb_poster_only_callback(callback: CallbackQuery, state: FSMContext):
         await callback.answer("❌ TMDB da poster topilmadi. Qo'lda rasm yuboring.", show_alert=True)
         return
     kind = data.get("tmdb_kind", "movie")
-    await state.update_data(poster_file_id=poster_id, tmdb_meta=data.get("tmdb_preview_meta"))
+    meta = data.get("tmdb_preview_meta") or {}
+    await state.update_data(
+        poster_file_id=poster_id,
+        tmdb_meta=meta,
+        trailer_url=meta.get("trailer_url"),
+    )
     await state.set_state(AddSeries.waiting_info if kind == "series" else AddMovie.waiting_info)
     await callback.answer("✅ Poster tanlandi")
     await callback.message.answer(MOVIE_INFO_PROMPT)
@@ -2976,28 +3356,39 @@ async def tmdb_apply_callback(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     poster_id = data.get("tmdb_preview_poster_id")
     info = data.get("tmdb_preview_info")
-    meta = data.get("tmdb_preview_meta")
+    meta = data.get("tmdb_preview_meta") or {}
     kind = data.get("tmdb_kind", "movie")
+    mode = data.get("tmdb_mode", "add")
+
+    if mode == "edit":
+        edit_kind = data.get("edit_kind", kind)
+        edit_code = data.get("edit_code", "")
+        ok = apply_tmdb_to_content(edit_kind, edit_code, info, meta=meta, poster_file_id=poster_id)
+        await state.clear()
+        if ok:
+            await callback.answer("✅ Yangilandi!")
+            await callback.message.answer(
+                f"✅ Kod <b>{escape(edit_code)}</b> TMDB ma'lumotlari bilan muvaffaqiyatli yangilandi!",
+                parse_mode="HTML",
+            )
+        else:
+            await callback.answer("❌ Kontent topilmadi.", show_alert=True)
+        return
+
     if not poster_id:
-        await state.update_data(info=info, tmdb_meta=meta)
+        await state.update_data(info=info, tmdb_meta=meta, trailer_url=meta.get("trailer_url"))
         await state.set_state(AddSeries.waiting_poster if kind == "series" else AddMovie.waiting_poster)
         await callback.answer()
         await callback.message.answer("🖼 TMDB da poster yo'q ekan. Rasmni qo'lda yuboring:")
         return
-    await state.update_data(poster_file_id=poster_id, info=info, tmdb_meta=meta)
+    await state.update_data(
+        poster_file_id=poster_id,
+        info=info,
+        tmdb_meta=meta,
+        trailer_url=meta.get("trailer_url"),
+    )
     await callback.answer("✅ Ma'lumot qo'llandi")
-    if kind == "series":
-        await state.set_state(AddSeries.waiting_premium)
-        await callback.message.answer(
-            "💎 Bu serial qaysi turda bo'lsin?",
-            reply_markup=content_level_keyboard("series_lvl"),
-        )
-    else:
-        await state.set_state(AddMovie.waiting_premium)
-        await callback.message.answer(
-            "💎 Bu kino qaysi turda bo'lsin?",
-            reply_markup=content_level_keyboard("movie_lvl"),
-        )
+    await ask_trailer_step(callback.message.chat.id, state, kind=kind)
 
 
 @dp.message(F.text == BTN_DEL_MOVIE, default_state)
@@ -3211,13 +3602,7 @@ async def finish_season(callback: CallbackQuery, state: FSMContext):
         await state.update_data(current_season=next_season)
         await callback.message.answer(season_upload_prompt(next_season), parse_mode="HTML")
         return
-    await callback.message.answer(
-        "✅ Barcha mavsumlar yuklandi!\n\n🖼 Endi serial posterini (fon rasmini) yuboring:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🤖 TMDB dan avto-to'ldirish", callback_data="tmdb_fill:series")],
-        ]),
-    )
-    await state.set_state(AddSeries.waiting_poster)
+    await ask_series_poster(callback.message.chat.id, state)
 
 
 @dp.message(AddSeries.waiting_poster, F.photo)
@@ -3237,12 +3622,56 @@ async def add_series_poster_wrong(message: Message):
 
 @dp.message(AddSeries.waiting_info)
 async def add_series_info(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("⚠️ Iltimos, serial haqida matn yuboring.")
+        return
     await state.update_data(info=message.text)
+    await ask_trailer_step(message.chat.id, state, kind="series")
+
+
+@dp.message(AddSeries.waiting_trailer, F.video)
+async def add_series_trailer_video(message: Message, state: FSMContext):
+    try:
+        sent = await bot.send_video(chat_id=SERIES_STORAGE_CHANNEL_ID, video=message.video.file_id)
+        trailer_file_id = sent.video.file_id
+    except Exception as e:
+        await message.answer(f"⚠️ Qisqa videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
+        return
+    await state.update_data(trailer_video_file_id=trailer_file_id)
     await message.answer(
-        "💎 Bu serial qaysi turda bo'lsin?",
+        "✅ Qisqa video (treyler) qabul qilindi!\n\n💎 Bu serial qaysi turda bo'lsin?",
         reply_markup=content_level_keyboard("series_lvl")
     )
     await state.set_state(AddSeries.waiting_premium)
+
+
+@dp.message(AddSeries.waiting_trailer)
+async def add_series_trailer_text(message: Message, state: FSMContext):
+    url = validate_trailer_url(message.text or "")
+    if not url:
+        await message.answer(
+            "⚠️ Iltimos, qisqa video fayl yuboring, http/https treyler havolasini yozing "
+            "yoki «⏭ O'tkazib yuborish» tugmasini bosing."
+        )
+        return
+    await state.update_data(trailer_url=url)
+    await message.answer(
+        "✅ Treyler havola saqlandi!\n\n💎 Bu serial qaysi turda bo'lsin?",
+        reply_markup=content_level_keyboard("series_lvl")
+    )
+    await state.set_state(AddSeries.waiting_premium)
+
+
+@dp.callback_query(F.data == "trailer_skip:series", AddSeries.waiting_trailer)
+async def add_series_trailer_skip(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await state.set_state(AddSeries.waiting_premium)
+    await callback.message.edit_text(
+        "💎 Bu serial qaysi turda bo'lsin?",
+        reply_markup=content_level_keyboard("series_lvl")
+    )
+    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("series_lvl:"), AddSeries.waiting_premium)
@@ -3253,15 +3682,21 @@ async def add_series_save(callback: CallbackQuery, state: FSMContext):
     if level not in CONTENT_LEVEL_NAMES:
         return
     data = await state.get_data()
-    add_series(data["code"], data["poster_file_id"], data["info"], data["seasons_count"], level,
-               meta=data.get("tmdb_meta"))
+    t_vid = data.get("trailer_video_file_id")
+    t_url = data.get("trailer_url") or (data.get("tmdb_meta") or {}).get("trailer_url")
+    add_series(
+        data["code"], data["poster_file_id"], data["info"], data["seasons_count"], level,
+        meta=data.get("tmdb_meta"), trailer_video_file_id=t_vid, trailer_url=t_url,
+    )
     await state.clear()
     await callback.message.edit_text(
         f"✅ Serial muvaffaqiyatli saqlandi! ({CONTENT_LEVEL_NAMES[level]})\n\n🔢 Kod: <b>{data['code']}</b>",
         parse_mode="HTML"
     )
-    await callback.message.answer("📢 Kanalga qanday e'lon qilaylik?",
-                                  reply_markup=announce_choice_keyboard("series", data["code"]))
+    await callback.message.answer(
+        "📢 Kanalga qanday e'lon qilaylik?",
+        reply_markup=announce_choice_keyboard("series", data["code"], has_trailer=bool(t_vid))
+    )
     await callback.answer()
 
 
@@ -3855,11 +4290,47 @@ def announce_caption(item: dict, code: str) -> str:
     return label + info + footer
 
 
+def _announce_post_keyboard(content_type: str, code: str, item: dict | None = None,
+                            include_trailer: bool = True) -> InlineKeyboardMarkup:
+    deep_link = f"https://t.me/{BOT_USERNAME}?start={code}"
+    label = "Filmni" if content_type == "movie" else "Serialni"
+    text_word = "filmni" if content_type == "movie" else "serialni"
+    share_url = f"https://t.me/share/url?url={deep_link}&text=🎬 {code}-kodli {text_word} ko'ring!"
+    rows = [[InlineKeyboardButton(text=f"🎬 {label} tomosha qilish", url=deep_link)]]
+    if include_trailer and _has_any_trailer(item):
+        if item.get("trailer_video_file_id"):
+            rows.append([InlineKeyboardButton(
+                text="🎞 Qisqa video (treyler)",
+                url=f"https://t.me/{BOT_USERNAME}?start=tr_{code}",
+            )])
+        elif item.get("trailer_url"):
+            rows.append([InlineKeyboardButton(text="▶️ Treyler (YouTube)", url=item["trailer_url"])])
+    rows.append([InlineKeyboardButton(text="📤 Ulashish", url=share_url)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 @dp.callback_query(F.data.startswith("announce_video:"))
 async def announce_video_start(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         return
     _, content_type, code = callback.data.split(":")
+    item = get_movie(code) if content_type == "movie" else get_series(code)
+    if item and item.get("trailer_video_file_id"):
+        try:
+            await bot.send_video(
+                chat_id=ANNOUNCE_CHANNEL,
+                video=item["trailer_video_file_id"],
+                caption=announce_caption(item, code),
+                parse_mode="HTML",
+                reply_markup=_announce_post_keyboard(content_type, code, item, include_trailer=False),
+            )
+            await callback.message.edit_text("✅ Saqlangan qisqa video bilan kanalga e'lon qilindi!")
+            await callback.answer()
+            return
+        except Exception as e:
+            await callback.message.edit_text(f"⚠️ Saqlangan video bilan e'lon qilib bo'lmadi: {e}")
+            await callback.answer()
+            return
     await state.update_data(announce_type=content_type, announce_code=code)
     await state.set_state(AnnouncePromo.waiting_video)
     await callback.message.edit_text("🎥 Qisqacha (reklama) videoni yuboring:")
@@ -3875,14 +4346,7 @@ async def announce_video_receive(message: Message, state: FSMContext):
     if not item:
         await message.answer("❌ Topilmadi.")
         return
-    deep_link = f"https://t.me/{BOT_USERNAME}?start={code}"
-    label = "Filmni" if content_type == "movie" else "Serialni"
-    text_word = "filmni" if content_type == "movie" else "serialni"
-    share_url = f"https://t.me/share/url?url={deep_link}&text=🎬 {code}-kodli {text_word} ko'ring!"
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"🎬 {label} tomosha qilish", url=deep_link)],
-        [InlineKeyboardButton(text="📤 Ulashish", url=share_url)]
-    ])
+    kb = _announce_post_keyboard(content_type, code, item, include_trailer=False)
     try:
         await bot.send_video(
             chat_id=ANNOUNCE_CHANNEL, video=message.video.file_id,
@@ -3907,14 +4371,7 @@ async def announce_photo(callback: CallbackQuery):
     if not item or not item.get("poster_file_id"):
         await callback.answer("❌ Poster topilmadi.", show_alert=True)
         return
-    deep_link = f"https://t.me/{BOT_USERNAME}?start={code}"
-    label = "Filmni" if content_type == "movie" else "Serialni"
-    text_word = "filmni" if content_type == "movie" else "serialni"
-    share_url = f"https://t.me/share/url?url={deep_link}&text=🎬 {code}-kodli {text_word} ko'ring!"
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"🎬 {label} tomosha qilish", url=deep_link)],
-        [InlineKeyboardButton(text="📤 Ulashish", url=share_url)]
-    ])
+    kb = _announce_post_keyboard(content_type, code, item, include_trailer=True)
     try:
         await bot.send_photo(
             chat_id=ANNOUNCE_CHANNEL, photo=item["poster_file_id"],
@@ -3986,6 +4443,8 @@ EDIT_FIELD_PROMPTS = {
     "poster_file_id": "🖼 Yangi poster rasmini yuboring:",
     "video_file_id": "🎬 Yangi asosiy video faylni yuboring:",
     "hd_video_file_id": "🎞 Yangi 1080p video faylni yuboring:",
+    "trailer_video_file_id": "🎞 Yangi qisqa video (treyler) faylini yuboring:",
+    "trailer_url": "🔗 Treyler havolasini (YouTube / https://...) yuboring:",
     "title": "🏷 Qisqa nomni yuboring (masalan: Interstellar):",
     "year": "📅 Chiqqan yilini yuboring (masalan: 2024):",
     "genres": "🎭 Janrlarni vergul bilan yuboring (masalan: Fantastika, Drama):",
@@ -3996,8 +4455,11 @@ EDIT_FIELD_PROMPTS = {
 
 def _edit_fields_keyboard(kind: str) -> InlineKeyboardMarkup:
     rows = [
+        [InlineKeyboardButton(text="🤖 TMDB dan yangilash (avto)", callback_data="ec_tmdb")],
         [InlineKeyboardButton(text="📝 Tavsif (info)", callback_data="ec_fld:info"),
          InlineKeyboardButton(text="🖼 Poster", callback_data="ec_fld:poster_file_id")],
+        [InlineKeyboardButton(text="🎞 Qisqa video (treyler)", callback_data="ec_fld:trailer_video_file_id"),
+         InlineKeyboardButton(text="🔗 Treyler havola", callback_data="ec_fld:trailer_url")],
         [InlineKeyboardButton(text="🏷 Nomi", callback_data="ec_fld:title"),
          InlineKeyboardButton(text="📅 Yili", callback_data="ec_fld:year")],
         [InlineKeyboardButton(text="🎭 Janri", callback_data="ec_fld:genres"),
@@ -4056,6 +4518,32 @@ async def edit_content_cancel(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+@dp.callback_query(F.data == "ec_tmdb", EditContent.waiting_field)
+async def edit_content_tmdb_start(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    if not TMDB_API_KEY:
+        await callback.answer(
+            "ℹ️ .env faylida TMDB_API_KEY o'rnatilmagan.",
+            show_alert=True,
+        )
+        return
+    data = await state.get_data()
+    kind = data.get("edit_kind", "movie")
+    await state.update_data(tmdb_kind=kind, tmdb_mode="edit", tmdb_candidates=[])
+    await state.set_state(TmdbLookup.waiting_query)
+    await callback.answer()
+    await callback.message.answer(
+        "🤖 <b>TMDB dan yangilash</b>\n\n"
+        "Kino/serial nomini (masalan: <code>Interstellar 2014</code>), TMDB ID sini yoki havolasini yozing.\n"
+        "<i>Yuklangan qisqa video saqlanib qoladi.</i>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="tmdb_manual")],
+        ]),
+    )
+
+
 @dp.callback_query(F.data.startswith("ec_fld:"), EditContent.waiting_field)
 async def edit_content_field(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
@@ -4099,6 +4587,12 @@ async def edit_content_save(message: Message, state: FSMContext):
         except ValueError:
             await message.answer("⚠️ Iltimos, 0.1 dan 10.0 gacha son kiriting (masalan: 8.4).")
             return
+    elif field == "trailer_url":
+        url = validate_trailer_url(message.text or "")
+        if not url:
+            await message.answer("⚠️ Iltimos, http:// yoki https:// bilan boshlanadigan to'g'ri havola yuboring.")
+            return
+        value = url
     elif field == "poster_file_id":
         if not message.photo:
             await message.answer("⚠️ Iltimos, rasm (poster) yuboring.")
@@ -4108,8 +4602,9 @@ async def edit_content_save(message: Message, state: FSMContext):
         if not message.video:
             await message.answer("⚠️ Iltimos, video fayl yuboring.")
             return
+        storage_id = SERIES_STORAGE_CHANNEL_ID if (kind == "series" and field == "trailer_video_file_id") else MOVIE_STORAGE_CHANNEL_ID
         try:
-            sent = await bot.send_video(chat_id=MOVIE_STORAGE_CHANNEL_ID, video=message.video.file_id)
+            sent = await bot.send_video(chat_id=storage_id, video=message.video.file_id)
             value = sent.video.file_id
         except Exception as e:
             await message.answer(f"⚠️ Videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")

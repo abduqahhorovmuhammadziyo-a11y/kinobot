@@ -34,9 +34,9 @@ ADMIN_IDS = _int_list(os.getenv("ADMIN_IDS", ""), [8468558516])
 PREMIUM_DAYS = 30
 PREMIUM_REMIND_SECONDS = 48 * 3600
 PREMIUM_PLANS = {
-    7: {"days": 7, "name": "7 kunlik", "emoji": "⚡", "price": 5000, "stars": 35, "tokens": 5},
-    15: {"days": 15, "name": "15 kunlik", "emoji": "🔥", "price": 9000, "stars": 60, "tokens": 9},
-    30: {"days": 30, "name": "30 kunlik", "emoji": "💎", "price": 15000, "stars": 100, "tokens": 15},
+    7: {"days": 7, "name": "7 kunlik", "emoji": "⚡", "price": 5000, "stars": 35, "tokens": 25},
+    15: {"days": 15, "name": "15 kunlik", "emoji": "🔥", "price": 9000, "stars": 60, "tokens": 45},
+    30: {"days": 30, "name": "30 kunlik", "emoji": "💎", "price": 15000, "stars": 100, "tokens": 75},
 }
 PREMIUM_TIERS = {
     1: {"name": "Premium", "emoji": "💎", "price": 15000, "features": [
@@ -44,7 +44,7 @@ PREMIUM_TIERS = {
         "1080p (Full HD) sifatda ko'rish",
         "Barcha kinolarni uzatish (forward) va saqlash",
         "Majburiy obuna va reklamasiz foydalanish",
-        "Cheksiz Kino-O'yinlar, 2x token va kuniga 3 ta Sirli Quti",
+        "Cheksiz Kino-O'yinlar (XP uchun), kunlik token limiti va kuniga 2 ta Sirli Quti",
         "Ustuvor VIP kino buyurtma",
     ]},
 }
@@ -59,7 +59,7 @@ AD_REFRESH_SECONDS = 24 * 3600
 
 TOKEN_NAME = "uzfilmtoken"
 TOKEN_EMOJI = "🪙"
-TOKEN_VALUE_UZS = 1000
+TOKEN_VALUE_UZS = 200
 TASK_MIN_SECONDS = 15
 TASK_REWARD_TOKENS = 1
 REF_REWARD_TOKENS = 1
@@ -71,15 +71,20 @@ TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
 # ============ O'YINLAR MARKAZI VA GAMIFIKATSIYA ============
 FREE_DAILY_QUIZ_LIMIT = 5
 FREE_DAILY_BOX_LIMIT = 1
-PREMIUM_BOX_LIMITS = {1: 3, 2: 3, 3: 3}
-PREMIUM_TOKEN_MULTIPLIER = 2
+PREMIUM_BOX_LIMITS = {1: 2, 2: 2, 3: 2}
+PREMIUM_TOKEN_MULTIPLIER = 1
+DAILY_GAME_TOKEN_CAP = 5
+GROUP_DAILY_TOKEN_LIMIT = 2
+GROUP_GAME_COOLDOWN_SECONDS = 20
+DUEL_DAILY_TOKEN_LIMIT = 2
 DUEL_QUESTIONS_COUNT = 5
-DUEL_WIN_TOKENS = 3
+DUEL_WIN_TOKENS = 2
+DUEL_DRAW_TOKENS = 0
 XP_PER_CORRECT = 15
 XP_PER_DUEL_WIN = 40
 XP_PER_BOX = 10
 XP_PER_WATCH = 5
-TRIAL_DAY_TOKEN_COST = 2
+TRIAL_DAY_TOKEN_COST = 10
 
 # ============ TELEGRAM MINI APP (WEBAPP) ============
 def _resolve_webapp_url() -> str:

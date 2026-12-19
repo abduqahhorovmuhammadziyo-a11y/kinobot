@@ -13,6 +13,7 @@ from config import (
     TOKEN_NAME,
     FREE_DAILY_QUIZ_LIMIT,
     PREMIUM_TOKEN_MULTIPLIER,
+    DAILY_GAME_TOKEN_CAP,
     XP_PER_CORRECT,
 )
 from db import (
@@ -136,6 +137,7 @@ async def quiz_answer_callback(callback: CallbackQuery):
     res = submit_quiz_answer(
         uid, int(qid_str), int(idx_str),
         reward_tokens=reward, streak_bonus=STREAK_BONUS_TOKENS,
+        daily_token_cap=DAILY_GAME_TOKEN_CAP,
     )
     if res is None:
         await callback.answer("ℹ️ Siz bu savolga allaqachon javob bergansiz.", show_alert=True)
@@ -145,10 +147,17 @@ async def quiz_answer_callback(callback: CallbackQuery):
     add_xp(uid, xp_gain, win_delta=1 if res["is_correct"] else 0)
 
     if res["is_correct"]:
-        verdict = (
-            f"✅ <b>To'g'ri javob!</b>\n"
-            f"{TOKEN_EMOJI} <b>+{res['tokens_earned']} {TOKEN_NAME}</b> va ⚡ <b>+{xp_gain} XP</b> berildi!"
-        )
+        if res["tokens_earned"] > 0:
+            verdict = (
+                f"✅ <b>To'g'ri javob!</b>\n"
+                f"{TOKEN_EMOJI} <b>+{res['tokens_earned']} {TOKEN_NAME}</b> va ⚡ <b>+{xp_gain} XP</b> berildi!"
+            )
+        else:
+            verdict = (
+                f"✅ <b>To'g'ri javob!</b>\n"
+                f"⚡ <b>+{xp_gain} XP</b> berildi! "
+                f"(Kunlik o'yin token limiti tugagan: {DAILY_GAME_TOKEN_CAP}/{DAILY_GAME_TOKEN_CAP} {TOKEN_EMOJI})"
+            )
         if res["bonus_earned"]:
             verdict += f"\n🎉 <b>{res['streak']}-kunlik streak bonusi: +{res['bonus_earned']} {TOKEN_EMOJI}!</b>"
     else:

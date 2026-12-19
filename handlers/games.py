@@ -16,8 +16,13 @@ from config import (
     FREE_DAILY_BOX_LIMIT,
     PREMIUM_BOX_LIMITS,
     PREMIUM_TOKEN_MULTIPLIER,
+    DAILY_GAME_TOKEN_CAP,
+    GROUP_DAILY_TOKEN_LIMIT,
+    GROUP_GAME_COOLDOWN_SECONDS,
+    DUEL_DAILY_TOKEN_LIMIT,
     DUEL_QUESTIONS_COUNT,
     DUEL_WIN_TOKENS,
+    DUEL_DRAW_TOKENS,
     XP_PER_CORRECT,
     XP_PER_DUEL_WIN,
     XP_PER_BOX,
@@ -27,6 +32,7 @@ from db import (
     get_tokens,
     get_user_game_profile,
     get_daily_usage,
+    get_group_cooldown_left,
     consume_daily_limit,
     get_next_emoji_puzzle,
     submit_emoji_answer,
@@ -75,9 +81,9 @@ def _limit_reached_text(used: int) -> str:
     return (
         f"⚡ <b>Bugungi bepul o'yin energiyasi tugadi ({used}/{FREE_DAILY_QUIZ_LIMIT}).</b>\n\n"
         "💎 <b>Premium</b> obunachilar esa:\n"
-        "• ♾ <b>Cheksiz</b> viktorina va emoji o'ynaydi\n"
-        f"• {TOKEN_EMOJI} Har bir g'alaba uchun <b>{PREMIUM_TOKEN_MULTIPLIER}x ko'proq token</b> oladi\n"
-        "• 🎁 Kuniga <b>2–4 ta Sirli Quti</b> ochadi\n\n"
+        "• ♾ <b>Cheksiz</b> viktorina va emoji o'ynaydi (XP uchun)\n"
+        f"• {TOKEN_EMOJI} Kunlik o'yin token limiti: <b>{DAILY_GAME_TOKEN_CAP} {TOKEN_EMOJI}</b>\n"
+        "• 🎁 Kuniga <b>2 ta Sirli Quti</b> ochadi\n\n"
         "Hoziroq Premium oling yoki 1v1 Duel / Sirli Qutida omadingizni sinang 👇"
     )
 
@@ -88,10 +94,12 @@ def _hub_text_and_kb(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     balance = get_tokens(user_id)
     box_limit = _box_limit_for_tier(tier)
     box_left = max(0, box_limit - gp["box_used_today"])
+    tok_used = gp.get("game_tokens_today", 0)
+    tok_left = max(0, DAILY_GAME_TOKEN_CAP - tok_used)
     xp_next = f"/{gp['next_xp']}" if gp["next_xp"] else " (MAX)"
 
     if tier > 0:
-        energy_line = f"♾ Cheksiz energiya (💎 Premium • <b>{PREMIUM_TOKEN_MULTIPLIER}x {TOKEN_EMOJI}</b>)"
+        energy_line = "♾ Cheksiz energiya (💎 Premium • XP uchun)"
     else:
         quiz_left = max(0, FREE_DAILY_QUIZ_LIMIT - gp["quiz_used_today"])
         energy_line = f"⚡ Bugungi energiya: <b>{quiz_left}/{FREE_DAILY_QUIZ_LIMIT}</b> (Premium'da cheksiz)"
@@ -101,6 +109,7 @@ def _hub_text_and_kb(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         f"Unvon: {gp['emoji']} <b>{gp['title']}</b> ({gp['xp']}{xp_next} XP)\n"
         f"{TOKEN_EMOJI} Balans: <b>{balance} {TOKEN_NAME}</b> • 🏆 G'alabalar: <b>{gp['wins']}</b>\n"
         f"{energy_line}\n"
+        f"🪙 Bugungi o'yin tokenlari: <b>{tok_left}/{DAILY_GAME_TOKEN_CAP}</b> qoldi\n"
         f"🎁 Bugungi Sirli Qutilar: <b>{box_left}/{box_limit}</b>\n\n"
         "O'yinni tanlang va token + XP yig'ing 👇"
     )
@@ -133,7 +142,7 @@ def _hub_text_and_kb(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         ],
     ]
     if tier == 0:
-        rows.append([InlineKeyboardButton(text="💎 Cheksiz O'yin & 2x Token (Premium)", callback_data="buy_premium")])
+        rows.append([InlineKeyboardButton(text="💎 Cheksiz O'yin & 2 ta Quti (Premium)", callback_data="buy_premium")])
     rows.append([InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -218,16 +227,27 @@ async def emoji_answer_callback(callback: CallbackQuery):
             return
 
     reward = PREMIUM_TOKEN_MULTIPLIER if tier > 0 else 1
-    res = submit_emoji_answer(uid, int(pid_str), int(idx_str), reward_tokens=reward, xp_reward=XP_PER_CORRECT)
+    res = submit_emoji_answer(
+        uid, int(pid_str), int(idx_str),
+        reward_tokens=reward, xp_reward=XP_PER_CORRECT,
+        daily_token_cap=DAILY_GAME_TOKEN_CAP,
+    )
     if res is None:
         await callback.answer("ℹ️ Siz bu topishmoqqa allaqachon javob bergansiz.", show_alert=True)
         return
 
     if res["is_correct"]:
-        verdict = (
-            f"✅ <b>To'g'ri topdingiz!</b>\n"
-            f"{TOKEN_EMOJI} <b>+{res['tokens_earned']} {TOKEN_NAME}</b> va ⚡ <b>+{res['xp_earned']} XP</b> qo'shildi!"
-        )
+        if res["tokens_earned"] > 0:
+            verdict = (
+                f"✅ <b>To'g'ri topdingiz!</b>\n"
+                f"{TOKEN_EMOJI} <b>+{res['tokens_earned']} {TOKEN_NAME}</b> va ⚡ <b>+{res['xp_earned']} XP</b> qo'shildi!"
+            )
+        else:
+            verdict = (
+                f"✅ <b>To'g'ri topdingiz!</b>\n"
+                f"⚡ <b>+{res['xp_earned']} XP</b> qo'shildi! "
+                f"(Kunlik o'yin token limiti tugagan: {DAILY_GAME_TOKEN_CAP}/{DAILY_GAME_TOKEN_CAP} {TOKEN_EMOJI})"
+            )
     else:
         verdict = (
             f"❌ <b>Xato.</b> To'g'ri javob: <b>{escape(res['correct_answer'])}</b>\n"
@@ -271,7 +291,7 @@ async def lucky_box_menu_callback(callback: CallbackQuery):
             InlineKeyboardButton(text="🎁 3-Quti", callback_data="lucky_box_open:3"),
         ])
     else:
-        rows.append([InlineKeyboardButton(text="💎 Premium olish (kuniga 2–4 ta quti!)", callback_data="buy_premium")])
+        rows.append([InlineKeyboardButton(text="💎 Premium olish (kuniga 2 ta quti!)", callback_data="buy_premium")])
     rows.append([
         InlineKeyboardButton(text="🎮 O'yinlar markazi", callback_data="game_hub"),
         InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu"),
@@ -285,7 +305,7 @@ async def lucky_box_open_callback(callback: CallbackQuery):
     box_num = callback.data.split(":", 1)[1]
     tier = get_premium_tier(uid)
     limit = _box_limit_for_tier(tier)
-    res = open_lucky_box(uid, tier, limit, xp_reward=XP_PER_BOX)
+    res = open_lucky_box(uid, tier, limit, xp_reward=XP_PER_BOX, daily_token_cap=DAILY_GAME_TOKEN_CAP)
     if res is None:
         await callback.answer("⏳ Bugungi qutilar tugadi! Ertaga keling yoki Premium oling.", show_alert=True)
         return
@@ -302,7 +322,7 @@ async def lucky_box_open_callback(callback: CallbackQuery):
     if left > 0:
         rows.append([InlineKeyboardButton(text="🎁 Yana quti ochish", callback_data="lucky_box_menu")])
     elif tier == 0:
-        rows.append([InlineKeyboardButton(text="💎 Premium bilan kuniga 2–4 ta oching!", callback_data="buy_premium")])
+        rows.append([InlineKeyboardButton(text="💎 Premium bilan kuniga 2 ta oching!", callback_data="buy_premium")])
     rows.append([InlineKeyboardButton(text="🎮 O'yinlar markazi", callback_data="game_hub")])
     await callback.answer("🎁 Tabriklaymiz!")
     await edit_or_send(callback, body, InlineKeyboardMarkup(inline_keyboard=rows))
@@ -314,8 +334,8 @@ async def duel_menu_callback(callback: CallbackQuery):
     text = (
         "⚔️ <b>1v1 Kino Duel</b>\n\n"
         f"Do'stingizni bellashuvga chaqiring! Ikkalangizga ham bir xil <b>{DUEL_QUESTIONS_COUNT} ta</b> savol beriladi.\n"
-        f"🏆 G'olibga: <b>+{DUEL_WIN_TOKENS} {TOKEN_EMOJI}</b> va <b>+{XP_PER_DUEL_WIN} XP</b>!\n"
-        "🤝 Durangda: har ikkalangizga <b>+1 🪙</b>.\n\n"
+        f"🏆 G'olibga: <b>+{DUEL_WIN_TOKENS} {TOKEN_EMOJI}</b> va <b>+{XP_PER_DUEL_WIN} XP</b> (kunlik duel limiti: {DUEL_DAILY_TOKEN_LIMIT} {TOKEN_EMOJI})!\n"
+        "🤝 Durangda: XP beriladi (token berilmaydi).\n\n"
         "Yangi duel yarating va havolani do'stingizga yuboring 👇"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -403,10 +423,15 @@ def _duel_result_text(duel_res: dict, viewer_id: int) -> str:
     c_score = duel_res["creator_score"]
     o_score = duel_res["opponent_score"]
     winner = duel_res["winner_id"]
+    my_tokens = duel_res.get("creator_tokens") if viewer_id == duel_res["creator_id"] else duel_res.get("opponent_tokens")
     if winner == 0:
-        verdict = "🤝 <b>Durang!</b> Har ikkalangizga <b>+1 🪙</b> berildi."
+        verdict = "🤝 <b>Durang!</b> Har ikkalangizga <b>+15 XP</b> berildi."
     elif winner == viewer_id:
-        verdict = f"🏆 <b>G'ALABA!</b> Sizga <b>+{DUEL_WIN_TOKENS} {TOKEN_EMOJI}</b> va <b>+{XP_PER_DUEL_WIN} XP</b> berildi!"
+        if my_tokens is not None and my_tokens == 0:
+            verdict = f"🏆 <b>G'ALABA!</b> <b>+{XP_PER_DUEL_WIN} XP</b> berildi (kunlik token limiti to'lgan)."
+        else:
+            earned = my_tokens if my_tokens is not None else DUEL_WIN_TOKENS
+            verdict = f"🏆 <b>G'ALABA!</b> Sizga <b>+{earned} {TOKEN_EMOJI}</b> va <b>+{XP_PER_DUEL_WIN} XP</b> berildi!"
     else:
         verdict = "😔 <b>Bu safar raqib g'olib chiqdi.</b> Keyingi duelda albatta yutasiz! (+15 XP)"
 
@@ -437,7 +462,13 @@ async def duel_play_callback(callback: CallbackQuery):
 async def duel_answer_callback(callback: CallbackQuery):
     _, code, idx_str = callback.data.split(":", 2)
     uid = callback.from_user.id
-    res = submit_duel_answer(code, uid, int(idx_str), win_tokens=DUEL_WIN_TOKENS, xp_win=XP_PER_DUEL_WIN)
+    res = submit_duel_answer(
+        code, uid, int(idx_str),
+        win_tokens=DUEL_WIN_TOKENS, xp_win=XP_PER_DUEL_WIN,
+        draw_tokens=DUEL_DRAW_TOKENS,
+        daily_source_limit=DUEL_DAILY_TOKEN_LIMIT,
+        daily_token_cap=DAILY_GAME_TOKEN_CAP,
+    )
     if res is None:
         await callback.answer("ℹ️ Bu savol allaqachon o'tib ketgan.", show_alert=True)
         return
@@ -488,13 +519,18 @@ def _group_question_kb(qid: int, options: list[str]) -> InlineKeyboardMarkup:
 
 @router.message(Command("kinogame"), F.chat.type.in_({"group", "supergroup"}))
 async def group_kinogame_command(message: Message):
+    wait = get_group_cooldown_left(message.chat.id, GROUP_GAME_COOLDOWN_SECONDS)
+    if wait > 0:
+        await message.answer(f"⏳ Biroz kuting! Yangi savolni {wait} soniyadan keyin boshlash mumkin.")
+        return
     q = start_group_question(message.chat.id)
     if not q:
         await message.answer("⚠️ Hozircha savollar topilmadi.")
         return
     text = (
         "🎮 <b>Guruh Kino-Viktorinasi!</b>\n"
-        f"Kim birinchi to'g'ri topsa — <b>+1 ball</b> va <b>+1 {TOKEN_EMOJI}</b> oladi!\n\n"
+        f"Kim birinchi to'g'ri topsa — <b>+1 ball</b>, <b>+{XP_PER_CORRECT} XP</b> va "
+        f"<b>+1 {TOKEN_EMOJI}</b> (kunlik limit: {GROUP_DAILY_TOKEN_LIMIT} {TOKEN_EMOJI})!\n\n"
         f"{q['question_text']}"
     )
     await message.answer(text, parse_mode="HTML", reply_markup=_group_question_kb(q["id"], q["options"]))
@@ -505,13 +541,18 @@ async def group_next_callback(callback: CallbackQuery):
     if callback.message.chat.type not in ("group", "supergroup"):
         await callback.answer()
         return
+    wait = get_group_cooldown_left(callback.message.chat.id, GROUP_GAME_COOLDOWN_SECONDS)
+    if wait > 0:
+        await callback.answer(f"⏳ {wait} soniyadan keyin yangi savol ochishingiz mumkin.", show_alert=True)
+        return
     q = start_group_question(callback.message.chat.id)
     if not q:
         await callback.answer("Savollar topilmadi.", show_alert=True)
         return
     text = (
         "🎮 <b>Guruh Kino-Viktorinasi!</b>\n"
-        f"Kim birinchi to'g'ri topsa — <b>+1 ball</b> va <b>+1 {TOKEN_EMOJI}</b> oladi!\n\n"
+        f"Kim birinchi to'g'ri topsa — <b>+1 ball</b>, <b>+{XP_PER_CORRECT} XP</b> va "
+        f"<b>+1 {TOKEN_EMOJI}</b> (kunlik limit: {GROUP_DAILY_TOKEN_LIMIT} {TOKEN_EMOJI})!\n\n"
         f"{q['question_text']}"
     )
     await callback.answer()
@@ -531,6 +572,8 @@ async def group_answer_callback(callback: CallbackQuery):
         int(idx_str),
         reward_tokens=1,
         xp_reward=XP_PER_CORRECT,
+        daily_source_limit=GROUP_DAILY_TOKEN_LIMIT,
+        daily_token_cap=DAILY_GAME_TOKEN_CAP,
     )
     if res["status"] == "closed":
         await callback.answer("⏳ Bu savolga allaqachon to'g'ri javob berilgan!", show_alert=False)
@@ -547,11 +590,15 @@ async def group_answer_callback(callback: CallbackQuery):
     rows = [bottom]
     if hooks.bot_username:
         rows.append([InlineKeyboardButton(text="🎬 Botda kino va VIP o'yinlar", url=f"https://t.me/{hooks.bot_username}")])
+    if res["tokens_earned"] > 0:
+        reward_txt = f"<b>+{res['tokens_earned']} {TOKEN_EMOJI}</b> va <b>+{res['xp_earned']} XP</b>"
+    else:
+        reward_txt = f"<b>+{res['xp_earned']} XP</b> (kunlik token limiti to'lgan)"
     try:
         await callback.message.edit_text(
             f"🏆 <b>{escape(res['winner_name'])}</b> birinchi bo'lib to'g'ri topdi!\n\n"
             f"✅ Javob: <b>{escape(res['correct_answer'])}</b>\n"
-            f"Mukofot: <b>+{res['tokens_earned']} {TOKEN_EMOJI}</b> va <b>+{res['xp_earned']} XP</b>",
+            f"Mukofot: {reward_txt}",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
         )
