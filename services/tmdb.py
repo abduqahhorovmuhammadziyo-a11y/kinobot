@@ -7,7 +7,12 @@ from html import escape
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from config import TMDB_API_KEY
+from config import (
+    TMDB_API_KEY,
+    TMDB_AUTO_TRANSLATE,
+    TMDB_DEFAULT_CONTENT_LANGUAGE,
+)
+from services.translator import translate_country_name, translate_movie_text_to_uz
 
 TMDB_BASE = "https://api.themoviedb.org/3"
 TMDB_IMG_BASE = "https://image.tmdb.org/t/p/w780"
@@ -238,45 +243,14 @@ def _safe_html_caption(lines: list[str], overview: str, max_len: int = 980) -> s
     return f"{base}{prefix}{escape(clean_ov)}" if clean_ov else base
 
 
-def parse_tmdb_details(details: dict, kind: str = "movie") -> dict:
-    """TMDB API javobini botning strukturali metama'lumotlari va HTML tavsifiga aylantiradi."""
-    if kind == "series":
-        title = details.get("name") or details.get("original_name") or "Nomsiz serial"
-        original_title = details.get("original_name") or title
-        date_raw = details.get("first_air_date") or ""
-        ep_runtimes = details.get("episode_run_time") or []
-        duration_min = ep_runtimes[0] if ep_runtimes else None
-        seasons_count = details.get("number_of_seasons") or 1
-    else:
-        title = details.get("title") or details.get("original_title") or "Nomsiz kino"
-        original_title = details.get("original_title") or title
-        date_raw = details.get("release_date") or ""
-        duration_min = details.get("runtime") or None
-        seasons_count = None
-
-    year = int(date_raw[:4]) if len(date_raw) >= 4 and date_raw[:4].isdigit() else None
-    genres = normalize_genres(details.get("genres") or [])
-    countries_list = [c["name"] for c in (details.get("production_countries") or []) if c.get("name")]
-    country = ", ".join(countries_list[:2]) if countries_list else None
-    orig_lang = details.get("original_language") or ""
-    language = _LANG_MAP.get(orig_lang, orig_lang.upper() if orig_lang else None)
-
-    vote_avg = details.get("vote_average")
-    rating_imdb = round(float(vote_avg), 1) if vote_avg and float(vote_avg) > 0 else None
-    overview = (details.get("overview") or "").strip()
-
-    poster_path = details.get("poster_path")
-    poster_url = f"{TMDB_IMG_BASE}{poster_path}" if poster_path else None
-    backdrop_path = details.get("backdrop_path")
-    backdrop_url = f"{TMDB_BACKDROP_BASE}{backdrop_path}" if backdrop_path else None
-
-    trailer_url = extract_best_trailer_url(details.get("videos"))
-    director, cast_names = extract_credits_summary(details.get("credits"), details=details, kind=kind)
-    ext_ids = details.get("external_ids") or {}
-    imdb_id = (ext_ids.get("imdb_id") or details.get("imdb_id") or "").strip() or None
-    tmdb_id = details.get("id")
-
-    lines = [f"🎬 <b>{escape(title)}</b>"]
+def build_tmdb_caption(title: str, year: int | None = None, genres: str | None = None,
+                       country: str | None = None, language: str | None = None,
+                       rating_imdb: float | None = None, duration_min: int | None = None,
+                       director: str | None = None, cast_names: str | None = None,
+                       overview: str = "", kind: str = "movie",
+                       max_len: int = 980) -> str:
+    """TMDB strukturali maydonlaridan Telegram HTML kartochka tavsifini tuzadi."""
+    lines = [f"🎬 <b>{escape(title or 'Nomsiz')}</b>"]
     if year:
         lines.append(f"📅 Yili: {year}")
     if genres:
@@ -294,8 +268,66 @@ def parse_tmdb_details(details: dict, kind: str = "movie") -> dict:
         lines.append(f"🎥 {label}: {escape(director)}")
     if cast_names:
         lines.append(f"👥 Rollarda: {escape(cast_names)}")
+    return _safe_html_caption(lines, overview, max_len=max_len)
 
-    info = _safe_html_caption(lines, overview)
+
+def parse_tmdb_details(details: dict, kind: str = "movie",
+                       default_language: str | None = None) -> dict:
+    """TMDB API javobini botning strukturali metama'lumotlari va HTML tavsifiga aylantiradi."""
+    if kind == "series":
+        title = details.get("name") or details.get("original_name") or "Nomsiz serial"
+        original_title = details.get("original_name") or title
+        date_raw = details.get("first_air_date") or ""
+        ep_runtimes = details.get("episode_run_time") or []
+        duration_min = ep_runtimes[0] if ep_runtimes else None
+        seasons_count = details.get("number_of_seasons") or 1
+    else:
+        title = details.get("title") or details.get("original_title") or "Nomsiz kino"
+        original_title = details.get("original_title") or title
+        date_raw = details.get("release_date") or ""
+        duration_min = details.get("runtime") or None
+        seasons_count = None
+
+    year = int(date_raw[:4]) if len(date_raw) >= 4 and date_raw[:4].isdigit() else None
+    genres = normalize_genres(details.get("genres") or [])
+    countries_list = []
+    for c in (details.get("production_countries") or []):
+        cname = translate_country_name(c)
+        if cname and cname not in countries_list:
+            countries_list.append(cname)
+    country = ", ".join(countries_list[:2]) if countries_list else None
+    orig_lang = details.get("original_language") or ""
+    orig_language_name = _LANG_MAP.get(orig_lang, orig_lang.upper() if orig_lang else None)
+    language = (default_language or "").strip() or orig_language_name
+
+    vote_avg = details.get("vote_average")
+    rating_imdb = round(float(vote_avg), 1) if vote_avg and float(vote_avg) > 0 else None
+    overview = (details.get("overview") or "").strip()
+
+    poster_path = details.get("poster_path")
+    poster_url = f"{TMDB_IMG_BASE}{poster_path}" if poster_path else None
+    backdrop_path = details.get("backdrop_path")
+    backdrop_url = f"{TMDB_BACKDROP_BASE}{backdrop_path}" if backdrop_path else None
+
+    trailer_url = extract_best_trailer_url(details.get("videos"))
+    director, cast_names = extract_credits_summary(details.get("credits"), details=details, kind=kind)
+    ext_ids = details.get("external_ids") or {}
+    imdb_id = (ext_ids.get("imdb_id") or details.get("imdb_id") or "").strip() or None
+    tmdb_id = details.get("id")
+
+    info = build_tmdb_caption(
+        title=title,
+        year=year,
+        genres=genres,
+        country=country,
+        language=language,
+        rating_imdb=rating_imdb,
+        duration_min=duration_min,
+        director=director,
+        cast_names=cast_names,
+        overview=overview,
+        kind=kind,
+    )
 
     return {
         "tmdb_id": tmdb_id,
@@ -306,14 +338,17 @@ def parse_tmdb_details(details: dict, kind: str = "movie") -> dict:
         "genres": genres,
         "country": country,
         "language": language,
+        "original_language": orig_language_name,
         "rating_imdb": rating_imdb,
         "duration_min": duration_min,
         "seasons_count": seasons_count,
         "director": director,
         "cast_names": cast_names,
+        "overview": overview,
         "poster_url": poster_url,
         "backdrop_url": backdrop_url,
         "trailer_url": trailer_url,
+        "translation_provider": "none",
         "info": info,
     }
 
@@ -413,8 +448,10 @@ def _fetch_tmdb_details_sync(tmdb_id: int, kind: str = "movie", api_key: str = "
     best_videos = None
     best_credits = None
     best_ext = None
+    title_lang = None
+    overview_lang = None
 
-    # Avval uz-UZ, keyin ru-RU, so'ng en-US dan eng to'liq ma'lumotni yig'amiz
+    # Avval uz-UZ, keyin ru-RU (ruschadan o'zbekchaga tarjima eng sifatli), so'ng en-US
     for lang in ("uz-UZ", "ru-RU", "en-US"):
         params = {
             "language": lang,
@@ -429,17 +466,35 @@ def _fetch_tmdb_details_sync(tmdb_id: int, kind: str = "movie", api_key: str = "
         if not d or not (d.get("title") or d.get("name")):
             continue
 
+        cur_title = (d.get("name") if kind == "series" else d.get("title")) or ""
+        cur_overview = (d.get("overview") or "").strip()
+
         if best is None:
             best = dict(d)
+            if cur_title:
+                title_lang = lang
+            if cur_overview:
+                overview_lang = lang
         else:
-            if not best.get("overview") and d.get("overview"):
-                best["overview"] = d["overview"]
+            if not best.get("overview") and cur_overview:
+                best["overview"] = cur_overview
+                overview_lang = lang
             if not best.get("genres") and d.get("genres"):
                 best["genres"] = d["genres"]
             if not best.get("poster_path") and d.get("poster_path"):
                 best["poster_path"] = d["poster_path"]
             if not best.get("backdrop_path") and d.get("backdrop_path"):
                 best["backdrop_path"] = d["backdrop_path"]
+            # uz-UZ nomi asl (inglizcha) nom bilan bir xil qaytishi mumkin — ru-RU dan tarjima qilish yaxshiroq
+            if title_lang == "uz-UZ" and lang == "ru-RU":
+                orig_t = (d.get("original_name") if kind == "series" else d.get("original_title")) or ""
+                best_t = (best.get("name") if kind == "series" else best.get("title")) or ""
+                if best_t and orig_t and best_t.strip().casefold() == orig_t.strip().casefold() and cur_title:
+                    if kind == "series":
+                        best["name"] = cur_title
+                    else:
+                        best["title"] = cur_title
+                    title_lang = lang
 
         vids = (d.get("videos") or {}).get("results") or []
         if vids:
@@ -469,7 +524,35 @@ def _fetch_tmdb_details_sync(tmdb_id: int, kind: str = "movie", api_key: str = "
         best["credits"] = best_credits
     if best_ext:
         best["external_ids"] = best_ext
-    return parse_tmdb_details(best, kind=kind)
+    parsed = parse_tmdb_details(best, kind=kind, default_language=TMDB_DEFAULT_CONTENT_LANGUAGE)
+
+    if TMDB_AUTO_TRANSLATE:
+        src_lang = overview_lang or title_lang or "auto"
+        tr = translate_movie_text_to_uz(
+            title=parsed["title"],
+            overview=parsed.get("overview", ""),
+            source_lang=src_lang,
+            has_uz_title=(title_lang == "uz-UZ"),
+            has_uz_overview=(overview_lang == "uz-UZ"),
+        )
+        parsed["translation_provider"] = tr["provider"]
+        if tr["provider"] in ("gemini", "google"):
+            parsed["title"] = tr["title"] or parsed["title"]
+            parsed["overview"] = tr["overview"]
+            parsed["info"] = build_tmdb_caption(
+                title=parsed["title"],
+                year=parsed.get("year"),
+                genres=parsed.get("genres"),
+                country=parsed.get("country"),
+                language=parsed.get("language"),
+                rating_imdb=parsed.get("rating_imdb"),
+                duration_min=parsed.get("duration_min"),
+                director=parsed.get("director"),
+                cast_names=parsed.get("cast_names"),
+                overview=parsed.get("overview", ""),
+                kind=kind,
+            )
+    return parsed
 
 
 def _search_tmdb_sync(query: str, kind: str = "movie", api_key: str = "") -> dict | None:

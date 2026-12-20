@@ -106,9 +106,11 @@ function renderCard(it) {
   const icon = it.kind === "movie" ? "🎬" : "📺";
   return `
     <div class="movie-card" data-kind="${esc(it.kind)}" data-code="${esc(it.code)}">
-      ${it.premium ? '<span class="vip-badge">💎 VIP</span>' : ""}
-      ${rate ? `<span class="rate-badge">${esc(rate)}</span>` : ""}
-      <img class="movie-poster" src="${esc(it.poster_url)}" alt="${esc(it.title)}" loading="lazy" />
+      <div class="poster-wrap">
+        ${it.premium ? '<span class="vip-badge">💎 VIP</span>' : ""}
+        ${rate ? `<span class="rate-badge">${esc(rate)}</span>` : ""}
+        <img class="movie-poster" src="${esc(it.poster_url)}" alt="${esc(it.title)}" loading="lazy" />
+      </div>
       <div class="movie-meta">
         <div class="movie-title">${esc(it.title)}</div>
         <div class="movie-sub">${icon} #${esc(it.code)} • 👁 ${it.views}</div>
@@ -165,38 +167,44 @@ async function openDetail(kind, code) {
       : "";
 
     const botUser = state.boot && state.boot.bot_username;
-    const shareBtnHtml = botUser ? `<button class="btn" id="share-item-btn" style="max-width:52px" title="Ulashish">📤</button>` : "";
+    const shareBtnHtml = botUser ? `<button class="btn btn-share" id="share-item-btn" title="Ulashish">📤</button>` : "";
+    const backdropHtml = it.backdrop_url
+      ? `<div class="modal-backdrop-hero"><img class="modal-backdrop-img" src="${esc(it.backdrop_url)}" alt="" /></div>`
+      : "";
 
     body.innerHTML = `
-      <div class="modal-hero">
+      ${backdropHtml}
+      <div class="modal-hero ${it.backdrop_url ? "has-backdrop" : ""}">
         <img class="modal-poster" src="${esc(it.poster_url)}" alt="${esc(it.title)}" />
-        <div>
+        <div style="min-width:0; flex:1">
           <h3>${esc(it.title)}</h3>
           <p class="muted" style="margin:6px 0">${esc(it.badges || `Kod #${it.code}`)}</p>
           <p class="muted">${it.premium ? "💎 Premium kontent" : "🆓 Oddiy kontent"}${it.has_hd ? " • 🎞 1080p" : ""} • 👁 ${it.views}</p>
         </div>
       </div>
-      <p class="muted" style="margin-bottom:12px">${esc(it.description)}</p>
-      ${it.director ? `<p class="muted" style="margin-bottom:6px">🎥 <b>${it.kind === "series" ? "Yaratuvchi" : "Rejissyor"}:</b> ${esc(it.director)}</p>` : ""}
-      ${it.cast_names ? `<p class="muted" style="margin-bottom:10px">👥 <b>Rollarda:</b> ${esc(it.cast_names)}</p>` : ""}
-      <div class="row-between" style="gap:8px; margin-bottom:12px; flex-wrap:wrap">
-        <button class="btn btn-gold" id="watch-in-bot-btn">▶️ Botda tomosha qilish</button>
-        ${(it.has_trailer || it.trailer_url) ? `<button class="btn btn-blue" id="trailer-btn">🎞 Qisqa video / Treyler</button>` : ""}
-        <button class="btn" id="fav-toggle-btn" style="max-width:120px">${it.is_favorite ? "💔 Olish" : "❤️ Sevimli"}</button>
-        ${shareBtnHtml}
-      </div>
-      <div class="card-title" style="font-size:14px">⭐ Baho bering (+5 XP)</div>
-      <div class="stars-row" id="modal-stars">${stars}</div>
-      ${epsHtml}
-      <div style="margin-top:14px">
-        <div class="card-title" style="font-size:14px">💬 Sharhlar</div>
-        <div id="modal-reviews-list">${renderReviewsHtml(it.reviews)}</div>
-        <div class="promo-row" style="margin-top:8px">
-          <input id="review-input" type="text" maxlength="300" placeholder="Qisqa sharhingizni yozing..." />
-          <button id="review-send-btn" class="btn btn-blue">Yuborish</button>
+      <div class="modal-body-pad">
+        <p class="muted" style="margin-bottom:12px">${esc(it.description)}</p>
+        ${it.director ? `<p class="muted" style="margin-bottom:6px">🎥 <b>${it.kind === "series" ? "Yaratuvchi" : "Rejissyor"}:</b> ${esc(it.director)}</p>` : ""}
+        ${it.cast_names ? `<p class="muted" style="margin-bottom:10px">👥 <b>Rollarda:</b> ${esc(it.cast_names)}</p>` : ""}
+        <div class="modal-actions">
+          <button class="btn btn-gold btn-watch" id="watch-in-bot-btn">▶️ Botda tomosha qilish</button>
+          ${(it.has_trailer || it.trailer_url) ? `<button class="btn btn-blue btn-trailer" id="trailer-btn">🎞 Qisqa video / Treyler</button>` : ""}
+          <button class="btn btn-fav" id="fav-toggle-btn">${it.is_favorite ? "💔 Olish" : "❤️ Sevimli"}</button>
+          ${shareBtnHtml}
         </div>
+        <div class="card-title" style="font-size:14px">⭐ Baho bering (+5 XP)</div>
+        <div class="stars-row" id="modal-stars">${stars}</div>
+        ${epsHtml}
+        <div style="margin-top:14px">
+          <div class="card-title" style="font-size:14px">💬 Sharhlar</div>
+          <div id="modal-reviews-list">${renderReviewsHtml(it.reviews)}</div>
+          <div class="promo-row" style="margin-top:8px">
+            <input id="review-input" type="text" maxlength="300" placeholder="Qisqa sharhingizni yozing..." />
+            <button id="review-send-btn" class="btn btn-blue">Yuborish</button>
+          </div>
+        </div>
+        ${similarHtml}
       </div>
-      ${similarHtml}
     `;
 
     document.getElementById("watch-in-bot-btn").onclick = () => openBotDeepLink(it.code);

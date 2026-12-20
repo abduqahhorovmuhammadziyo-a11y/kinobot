@@ -231,19 +231,19 @@ async def api_item_detail(request: web.Request) -> web.Response:
 
 
 def _placeholder_poster_svg(title: str, code: str) -> bytes:
-    safe_title = escape((title or f"#{code}")[:34])
+    safe_title = escape((title or f"#{code}")[:30])
     safe_code = escape(code)
     svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="360" height="520" viewBox="0 0 360 520">'
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="400" height="600" viewBox="0 0 400 600">'
         f'<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
         f'<stop offset="0%" stop-color="#19223c"/><stop offset="100%" stop-color="#0b0f1b"/>'
         f'</linearGradient></defs>'
-        f'<rect width="360" height="520" fill="url(#g)"/>'
-        f'<circle cx="180" cy="200" r="56" fill="#f5c451" fill-opacity="0.16" stroke="#f5c451" stroke-width="2"/>'
-        f'<polygon points="168,176 168,224 208,200" fill="#f5c451"/>'
-        f'<text x="180" y="320" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="22" font-weight="bold">{safe_title}</text>'
-        f'<text x="180" y="356" text-anchor="middle" fill="#8b9dc3" font-family="sans-serif" font-size="16">KOD #{safe_code}</text>'
-        f'<text x="180" y="476" text-anchor="middle" fill="#f5c451" font-family="sans-serif" font-size="14" letter-spacing="2">UZFILM</text>'
+        f'<rect width="400" height="600" fill="url(#g)"/>'
+        f'<circle cx="200" cy="235" r="62" fill="#f5c451" fill-opacity="0.16" stroke="#f5c451" stroke-width="2.5"/>'
+        f'<polygon points="186,208 186,262 232,235" fill="#f5c451"/>'
+        f'<text x="200" y="365" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="24" font-weight="bold">{safe_title}</text>'
+        f'<text x="200" y="405" text-anchor="middle" fill="#8b9dc3" font-family="sans-serif" font-size="18">KOD #{safe_code}</text>'
+        f'<text x="200" y="548" text-anchor="middle" fill="#f5c451" font-family="sans-serif" font-size="15" letter-spacing="3">UZFILM</text>'
         f'</svg>'
     )
     return svg.encode("utf-8")

@@ -75,6 +75,7 @@ from services.tmdb import (
     fetch_tmdb_details,
     download_poster,
     extract_meta_dict,
+    build_tmdb_caption,
     validate_trailer_url,
 )
 from services.ui import dashboard_text
@@ -284,6 +285,8 @@ class TmdbLookup(StatesGroup):
     waiting_query = State()
     waiting_pick = State()
     waiting_confirm = State()
+    waiting_edit_title = State()
+    waiting_edit_overview = State()
 
 
 def is_admin(user_id: int) -> bool:
@@ -3093,13 +3096,18 @@ def _tmdb_candidates_keyboard(candidates: list[dict], mode: str = "add") -> Inli
 
 
 async def _show_tmdb_preview(target_msg: Message, state: FSMContext, result: dict,
-                             kind: str, mode: str = "add", has_list: bool = False):
-    poster_bytes = await download_poster(result.get("poster_url"))
+                             kind: str, mode: str = "add", has_list: bool = False,
+                             poster_file_id_override: str | None = None):
+    poster_bytes = None if poster_file_id_override else await download_poster(result.get("poster_url"))
     meta = extract_meta_dict(result)
     t_url = (result.get("trailer_url") or "").strip()
 
     apply_label = "✅ Shu ma'lumot bilan yangilash" if mode == "edit" else "✅ Hammasini ishlatish"
     rows = [[InlineKeyboardButton(text=apply_label, callback_data="tmdb_apply")]]
+    rows.append([
+        InlineKeyboardButton(text="✏️ Nomini tahrirlash", callback_data="tmdb_edit_title"),
+        InlineKeyboardButton(text="📝 Tavsifni tahrirlash", callback_data="tmdb_edit_overview"),
+    ])
     if mode == "add":
         rows.append([InlineKeyboardButton(text="🖼 Faqat posterni olish", callback_data="tmdb_poster_only")])
     if t_url.startswith(("https://", "http://")):
@@ -3116,13 +3124,30 @@ async def _show_tmdb_preview(target_msg: Message, state: FSMContext, result: dic
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
 
     caption = result["info"]
+    notes = []
+    tr_provider = result.get("translation_provider")
+    if tr_provider == "gemini":
+        notes.append("🇺🇿 <i>Gemini AI bilan tarjima qilindi</i>")
+    elif tr_provider == "google":
+        notes.append("🇺🇿 <i>Google Translate bilan tarjima qilindi</i>")
+    elif tr_provider == "uz_native":
+        notes.append("🇺🇿 <i>TMDB (o'zbekcha)</i>")
     if t_url:
-        note = "\n\n🎞 <i>YouTube treyler topildi!</i>"
-        if len(caption) + len(note) <= 1020:
-            caption += note
+        notes.append("🎞 <i>YouTube treyler topildi!</i>")
+    if notes:
+        note_block = "\n\n" + " • ".join(notes)
+        if len(caption) + len(note_block) <= 1020:
+            caption += note_block
 
-    preview_poster_id = None
-    if poster_bytes:
+    preview_poster_id = poster_file_id_override
+    if poster_file_id_override:
+        await target_msg.answer_photo(
+            poster_file_id_override,
+            caption=caption[:1024],
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+    elif poster_bytes:
         sent = await target_msg.answer_photo(
             BufferedInputFile(poster_bytes, filename="tmdb_poster.jpg"),
             caption=caption[:1024],
@@ -3137,9 +3162,124 @@ async def _show_tmdb_preview(target_msg: Message, state: FSMContext, result: dic
         tmdb_preview_poster_id=preview_poster_id,
         tmdb_preview_info=result["info"],
         tmdb_preview_meta=meta,
+        tmdb_preview_overview=result.get("overview", ""),
+        tmdb_preview_provider=tr_provider,
+        tmdb_preview_has_list=has_list,
         tmdb_kind=kind,
     )
     await state.set_state(TmdbLookup.waiting_confirm)
+
+
+@dp.callback_query(F.data == "tmdb_edit_title", TmdbLookup.waiting_confirm)
+async def tmdb_edit_title_start(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await state.set_state(TmdbLookup.waiting_edit_title)
+    await callback.answer()
+    await callback.message.answer(
+        "✏️ <b>Yangi kino/serial nomini yozing</b> (o'zbekcha):\n<i>Bekor qilish: /restart</i>",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(TmdbLookup.waiting_edit_title)
+async def tmdb_edit_title_save(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    new_title = (message.text or "").strip()
+    if new_title.startswith("/restart"):
+        await state.clear()
+        await message.answer("🔄 Bekor qilindi.")
+        return
+    if not new_title:
+        await message.answer("⚠️ Iltimos, nomni matn ko'rinishida yuboring.")
+        return
+    data = await state.get_data()
+    meta = dict(data.get("tmdb_preview_meta") or {})
+    meta["title"] = new_title
+    kind = data.get("tmdb_kind", "movie")
+    overview = data.get("tmdb_preview_overview", "")
+    info = build_tmdb_caption(
+        title=new_title,
+        year=meta.get("year"),
+        genres=meta.get("genres"),
+        country=meta.get("country"),
+        language=meta.get("language"),
+        rating_imdb=meta.get("rating_imdb"),
+        duration_min=meta.get("duration_min"),
+        director=meta.get("director"),
+        cast_names=meta.get("cast_names"),
+        overview=overview,
+        kind=kind,
+    )
+    updated_result = {
+        **meta,
+        "overview": overview,
+        "info": info,
+        "translation_provider": data.get("tmdb_preview_provider"),
+    }
+    await _show_tmdb_preview(
+        message, state, updated_result,
+        kind=kind,
+        mode=data.get("tmdb_mode", "add"),
+        has_list=bool(data.get("tmdb_preview_has_list")),
+        poster_file_id_override=data.get("tmdb_preview_poster_id"),
+    )
+
+
+@dp.callback_query(F.data == "tmdb_edit_overview", TmdbLookup.waiting_confirm)
+async def tmdb_edit_overview_start(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await state.set_state(TmdbLookup.waiting_edit_overview)
+    await callback.answer()
+    await callback.message.answer(
+        "📝 <b>Yangi tavsif matnini yozing</b> (o'zbekcha):\n<i>Bekor qilish: /restart</i>",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(TmdbLookup.waiting_edit_overview)
+async def tmdb_edit_overview_save(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    new_overview = (message.text or "").strip()
+    if new_overview.startswith("/restart"):
+        await state.clear()
+        await message.answer("🔄 Bekor qilindi.")
+        return
+    if not new_overview:
+        await message.answer("⚠️ Iltimos, tavsifni matn ko'rinishida yuboring.")
+        return
+    data = await state.get_data()
+    meta = dict(data.get("tmdb_preview_meta") or {})
+    kind = data.get("tmdb_kind", "movie")
+    info = build_tmdb_caption(
+        title=meta.get("title") or "Nomsiz",
+        year=meta.get("year"),
+        genres=meta.get("genres"),
+        country=meta.get("country"),
+        language=meta.get("language"),
+        rating_imdb=meta.get("rating_imdb"),
+        duration_min=meta.get("duration_min"),
+        director=meta.get("director"),
+        cast_names=meta.get("cast_names"),
+        overview=new_overview,
+        kind=kind,
+    )
+    updated_result = {
+        **meta,
+        "overview": new_overview,
+        "info": info,
+        "translation_provider": data.get("tmdb_preview_provider"),
+    }
+    await _show_tmdb_preview(
+        message, state, updated_result,
+        kind=kind,
+        mode=data.get("tmdb_mode", "add"),
+        has_list=bool(data.get("tmdb_preview_has_list")),
+        poster_file_id_override=data.get("tmdb_preview_poster_id"),
+    )
 
 
 @dp.callback_query(F.data.startswith("tmdb_fill:"), StateFilter(AddMovie.waiting_poster, AddSeries.waiting_poster))

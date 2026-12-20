@@ -67,6 +67,10 @@ REF_REWARD_TOKENS = 1
 LIST_PAGE_SIZE = 8
 EP_PAGE_SIZE = 15
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
+TMDB_AUTO_TRANSLATE = os.getenv("TMDB_AUTO_TRANSLATE", "1").strip().lower() not in ("0", "false", "no", "off")
+TMDB_DEFAULT_CONTENT_LANGUAGE = os.getenv("TMDB_DEFAULT_CONTENT_LANGUAGE", "O'zbekcha").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 
 # ============ O'YINLAR MARKAZI VA GAMIFIKATSIYA ============
 FREE_DAILY_QUIZ_LIMIT = 5
