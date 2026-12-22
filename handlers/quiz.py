@@ -12,6 +12,7 @@ from config import (
     TOKEN_EMOJI,
     TOKEN_NAME,
     FREE_DAILY_QUIZ_LIMIT,
+    QUIZ_DAILY_TOKEN_LIMIT,
     PREMIUM_TOKEN_MULTIPLIER,
     DAILY_GAME_TOKEN_CAP,
     XP_PER_CORRECT,
@@ -137,6 +138,7 @@ async def quiz_answer_callback(callback: CallbackQuery):
     res = submit_quiz_answer(
         uid, int(qid_str), int(idx_str),
         reward_tokens=reward, streak_bonus=STREAK_BONUS_TOKENS,
+        daily_source_limit=QUIZ_DAILY_TOKEN_LIMIT,
         daily_token_cap=DAILY_GAME_TOKEN_CAP,
     )
     if res is None:
@@ -156,7 +158,7 @@ async def quiz_answer_callback(callback: CallbackQuery):
             verdict = (
                 f"✅ <b>To'g'ri javob!</b>\n"
                 f"⚡ <b>+{xp_gain} XP</b> berildi! "
-                f"(Kunlik o'yin token limiti tugagan: {DAILY_GAME_TOKEN_CAP}/{DAILY_GAME_TOKEN_CAP} {TOKEN_EMOJI})"
+                f"(Kunlik savol token limiti tugagan: {QUIZ_DAILY_TOKEN_LIMIT}/{QUIZ_DAILY_TOKEN_LIMIT} {TOKEN_EMOJI})"
             )
         if res["bonus_earned"]:
             verdict += f"\n🎉 <b>{res['streak']}-kunlik streak bonusi: +{res['bonus_earned']} {TOKEN_EMOJI}!</b>"
@@ -281,8 +283,8 @@ async def review_add_save(message: Message, state: FSMContext):
 
 
 # ============ ADMIN: VIKTORINA SAVOLI QO'SHISH ============
-@router.message(F.text == BTN_QUIZ_ADMIN, default_state)
-@router.message(Command("addquiz"), default_state)
+@router.message(F.text == BTN_QUIZ_ADMIN, F.chat.type == "private", default_state)
+@router.message(Command("addquiz"), F.chat.type == "private", default_state)
 async def quiz_admin_panel(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return

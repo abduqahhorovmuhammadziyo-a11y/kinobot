@@ -221,6 +221,10 @@ async function openDetail(kind, code) {
     }
     if (botUser) {
       document.getElementById("share-item-btn").onclick = () => {
+        if (tg && tg.switchInlineQuery) {
+          tg.switchInlineQuery(`share_${it.code}`, ["users", "groups", "channels"]);
+          return;
+        }
         const link = `https://t.me/${botUser}?start=${encodeURIComponent(it.code)}`;
         const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(`🎬 ${it.title} — botda tomosha qiling!`)}`;
         if (tg && tg.openTelegramLink) tg.openTelegramLink(shareUrl);
@@ -266,7 +270,9 @@ async function loadGames() {
   document.getElementById("game-xp-badge").textContent = `${r.xp} XP`;
   const next = r.next_xp || Math.max(r.xp, 1000);
   document.getElementById("game-xp-bar").style.width = `${Math.min(100, Math.round((r.xp / next) * 100))}%`;
-  document.getElementById("game-energy").textContent = g.energy_unlimited ? "♾ Cheksiz (💎 Premium)" : `⚡ Energiya: ${g.energy_left}/${g.energy_limit}`;
+  document.getElementById("game-energy").textContent = g.energy_unlimited
+    ? `♾ Cheksiz (🪙 savoldan: ${g.quiz_tokens_left}/${g.quiz_tokens_limit})`
+    : `⚡ Energiya: ${g.energy_left}/${g.energy_limit} • 🪙 ${g.quiz_tokens_left}/${g.quiz_tokens_limit}`;
   document.getElementById("game-boxes").textContent = `🎁 Quti: ${g.box_left}/${g.box_limit}`;
 
   // Photo Quiz (Kadrdan Top)
@@ -334,13 +340,19 @@ async function loadGames() {
 function renderPremiumTab() {
   if (!state.boot) return;
   const u = state.boot.user;
+  const disc = u.active_discount;
   document.getElementById("prem-status-title").textContent = u.premium_active
     ? `💎 Premium faol (${fmtDate(u.premium_expires_at)} gacha)`
-    : "Barcha imkoniyatlar bitta paketda";
+    : (disc ? `🔥 ${disc.percent}% chegirma faol (${disc.code})!` : "Barcha imkoniyatlar bitta paketda");
 
   const list = document.getElementById("plans-list");
   list.innerHTML = state.boot.plans.map(p => {
-    const sub = p.price ? `${p.price.toLocaleString("ru-RU")} so'm • ${p.stars} ⭐ • ${p.tokens} 🪙` : `${p.tokens} 🪙 (24 soat sinov)`;
+    const hasDisc = p.discount_percent && p.orig_price && p.price < p.orig_price;
+    const sub = p.price
+      ? (hasDisc
+          ? `<s>${p.orig_price.toLocaleString("ru-RU")}</s> ${p.price.toLocaleString("ru-RU")} so'm (-${p.discount_percent}%) • ${p.stars} ⭐ • ${p.tokens} 🪙`
+          : `${p.price.toLocaleString("ru-RU")} so'm • ${p.stars} ⭐ • ${p.tokens} 🪙`)
+      : `${p.tokens} 🪙 (24 soat sinov)`;
     const cardBtn = p.price ? `<button class="mini-btn blue" onclick="openBotDeepLink('premium')">💳/⭐</button>` : "";
     return `
       <div class="plan-card">
@@ -504,7 +516,7 @@ document.getElementById("lucky-boxes").addEventListener("click", async (e) => {
     await loadGames();
   } catch (err) {
     resEl.className = "notice err";
-    resEl.textContent = err.status === 429 ? "⏳ Bugungi qutilar tugadi! Premium bilan kuniga 3 ta oching." : "⚠️ Xatolik yuz berdi.";
+    resEl.textContent = err.status === 429 ? "⏳ Bugungi qutilar tugadi! Premium bilan kuniga 2 ta oching." : "⚠️ Xatolik yuz berdi.";
     resEl.classList.remove("hidden");
   }
 });
@@ -521,7 +533,9 @@ document.getElementById("emoji-options").addEventListener("click", async (e) => 
     });
     fb.className = res.is_correct ? "notice ok" : "notice err";
     fb.textContent = res.is_correct
-      ? `✅ To'g'ri! +${res.tokens_earned} 🪙 va +${res.xp_earned} XP`
+      ? (res.tokens_earned > 0
+          ? `✅ To'g'ri! +${res.tokens_earned} 🪙 va +${res.xp_earned} XP`
+          : `✅ To'g'ri! +${res.xp_earned} XP (kunlik savol token limiti tugagan)`)
       : `❌ Xato! To'g'ri javob: ${res.correct_answer}`;
     fb.classList.remove("hidden");
     await loadBootstrap();
@@ -545,7 +559,9 @@ document.getElementById("quiz-options").addEventListener("click", async (e) => {
     });
     fb.className = res.is_correct ? "notice ok" : "notice err";
     fb.textContent = res.is_correct
-      ? `✅ To'g'ri! +${res.tokens_earned} 🪙 va +${res.xp_earned} XP (Streak: ${res.streak})`
+      ? (res.tokens_earned > 0
+          ? `✅ To'g'ri! +${res.tokens_earned} 🪙 va +${res.xp_earned} XP (Streak: ${res.streak})`
+          : `✅ To'g'ri! +${res.xp_earned} XP (kunlik savol token limiti tugagan • Streak: ${res.streak})`)
       : `❌ Xato! To'g'ri javob: ${res.correct_answer}`;
     fb.classList.remove("hidden");
     await loadBootstrap();
@@ -594,7 +610,11 @@ document.getElementById("promo-btn").addEventListener("click", async () => {
   try {
     const res = await api("/api/promo", { method: "POST", body: { code: input.value.trim() } });
     out.className = "notice ok";
-    out.textContent = `🎉 Promokod faollashtirildi! (${res.days ? res.days + " kun VIP " : ""}${res.tokens ? "+" + res.tokens + " 🪙" : ""})`;
+    const parts = [];
+    if (res.discount_percent) parts.push(`🔥 ${res.discount_percent}% chegirma`);
+    if (res.days) parts.push(`${res.days} kun VIP`);
+    if (res.tokens) parts.push(`+${res.tokens} 🪙`);
+    out.textContent = `🎉 Promokod faollashtirildi! (${parts.join(" ")})`;
     out.classList.remove("hidden");
     input.value = "";
     await loadBootstrap();

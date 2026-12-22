@@ -98,9 +98,7 @@ def _rate_button(kind: str, code: str) -> InlineKeyboardButton:
 def _share_button(code: str, title: str, bot_username: str | None) -> InlineKeyboardButton | None:
     if not bot_username:
         return None
-    link = f"https://t.me/{bot_username}?start={code}"
-    share_url = f"https://t.me/share/url?url={quote(link)}&text={quote(f'🎬 {title} — botda tomosha qiling!')}"
-    return InlineKeyboardButton(text="📤 Ulashish", url=share_url)
+    return InlineKeyboardButton(text="📤 Ulashish", switch_inline_query=f"share_{code}")
 
 
 def _reviews_button(kind: str, code: str) -> InlineKeyboardButton:

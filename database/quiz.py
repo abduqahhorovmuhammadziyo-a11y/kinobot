@@ -119,16 +119,13 @@ def _yesterday_str(ts: int | None = None) -> str:
 def submit_quiz_answer(connect: Callable, add_tokens_fn: Callable, user_id: int,
                        question_id: int, selected_index: int,
                        reward_tokens: int = 1, streak_bonus: int = 2,
+                       daily_source_limit: int | None = None,
                        daily_token_cap: int | None = None) -> dict | None:
     """Viktorina javobini tekshiradi, streak va token hisoblaydi. Allaqachon javob berilgan bo'lsa None."""
     now = int(time.time())
     conn = connect()
     cur = conn.cursor()
-    cur.execute("SELECT 1 FROM quiz_attempts WHERE user_id = ? AND question_id = ?", (user_id, question_id))
-    if cur.fetchone():
-        conn.close()
-        return None
-
+    cur.execute("BEGIN IMMEDIATE")
     cur.execute(
         "SELECT options_json, correct_index, movie_code FROM quiz_questions WHERE id = ?",
         (question_id,),
@@ -143,10 +140,14 @@ def submit_quiz_answer(connect: Callable, add_tokens_fn: Callable, user_id: int,
     is_correct = 1 if int(selected_index) == correct_index else 0
 
     cur.execute(
-        "INSERT INTO quiz_attempts (user_id, question_id, selected_index, is_correct, answered_at) "
+        "INSERT OR IGNORE INTO quiz_attempts (user_id, question_id, selected_index, is_correct, answered_at) "
         "VALUES (?, ?, ?, ?, ?)",
         (user_id, question_id, int(selected_index), is_correct, now),
     )
+    if cur.rowcount == 0:
+        conn.rollback()
+        conn.close()
+        return None
 
     today = _today_str(now)
     yesterday = _yesterday_str(now)
@@ -197,11 +198,19 @@ def submit_quiz_answer(connect: Callable, add_tokens_fn: Callable, user_id: int,
         tokens_earned = grant_capped_game_tokens(
             connect, add_tokens_fn, user_id, reward_tokens, "quiz_correct",
             daily_token_cap=daily_token_cap,
+            source_kind="quiz_tok" if daily_source_limit is not None else None,
+            source_limit=daily_source_limit,
         )
         cap_reached = tokens_earned < reward_tokens
-        if streak_advanced and new_streak > 0 and new_streak % 5 == 0:
-            bonus_earned = streak_bonus
-            add_tokens_fn(user_id, streak_bonus, f"quiz_streak_{new_streak}")
+        if streak_advanced and new_streak > 0 and new_streak % 5 == 0 and streak_bonus > 0:
+            if daily_token_cap is not None or daily_source_limit is not None:
+                bonus_earned = grant_capped_game_tokens(
+                    connect, add_tokens_fn, user_id, streak_bonus, f"quiz_streak_{new_streak}",
+                    daily_token_cap=daily_token_cap,
+                )
+            else:
+                bonus_earned = streak_bonus
+                add_tokens_fn(user_id, streak_bonus, f"quiz_streak_{new_streak}")
 
     return {
         "is_correct": bool(is_correct),

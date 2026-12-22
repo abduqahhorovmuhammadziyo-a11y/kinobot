@@ -306,3 +306,79 @@ def translate_movie_text_to_uz(title: str, overview: str, source_lang: str = "au
         "overview": out_overview,
         "provider": "google" if translated_any else "none",
     }
+
+
+def build_gemini_query_en_payload(query: str, model: str) -> dict:
+    """Kino/serial nomini TMDB qidiruvi uchun rasmiy inglizcha nomiga o'giruvchi Gemini so'rovi."""
+    prompt = (
+        "Quyidagi kino yoki serial nomini (o'zbek, rus yoki boshqa tilda yozilgan bo'lishi mumkin) "
+        "TMDB da qidirish uchun eng aniq rasmiy INGLIZCHA nomiga tarjima qil.\n"
+        "Qoidalar:\n"
+        "- Masalan: \"O'rgimchak odam\" -> \"Spider-Man\", \"Uyda yolg'iz\" -> \"Home Alone\", "
+        "\"Qora ritsar\" -> \"The Dark Knight\", \"Muqaddima\" -> \"Inception\", \"Yulduzlararo\" -> \"Interstellar\".\n"
+        "- Agar nom allaqachon inglizcha bo'lsa, o'zini qaytar.\n"
+        "- Yil raqamini yozma, faqat sof nomni qaytar.\n"
+        "- Faqat JSON qaytar.\n\n"
+        f"Query: {query}"
+    )
+    return {
+        "model": model or GEMINI_MODEL or "gemini-3.5-flash-lite",
+        "input": prompt,
+        "store": False,
+        "response_format": {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "english_title": {"type": "string"},
+                },
+                "required": ["english_title"],
+            },
+        },
+    }
+
+
+def _clean_translated_query(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = raw.strip().strip('"\'«»`').strip()
+    s = re.sub(r"\s+", " ", s)
+    return s or None
+
+
+def translate_query_to_en(query: str,
+                          gemini_api_key: str | None = None,
+                          gemini_model: str | None = None) -> str | None:
+    """O'zbekcha/ruscha kino qidiruv nomini TMDB uchun to'g'ridan-to'g'ri inglizchaga tarjima qiladi.
+
+    Ustuvorlik:
+    1. GEMINI_API_KEY bor bo'lsa — rasmiy inglizcha film nomini qaytaradi.
+    2. Aks holda yoki xato bo'lsa — kalitsiz Google Translate (sl=auto -> tl=en).
+    """
+    clean = (query or "").strip()
+    if not clean:
+        return None
+
+    key = GEMINI_API_KEY if gemini_api_key is None else gemini_api_key.strip()
+    model = GEMINI_MODEL if gemini_model is None else gemini_model.strip()
+
+    if key:
+        payload = build_gemini_query_en_payload(clean, model=model)
+        try:
+            data = _http_post_json(
+                GEMINI_INTERACTIONS_URL,
+                payload,
+                headers={"x-goog-api-key": key},
+                timeout=12,
+            )
+            parsed = _parse_gemini_json(_extract_gemini_text(data))
+            if parsed:
+                en_title = _clean_translated_query(parsed.get("english_title"))
+                if en_title:
+                    return en_title
+        except Exception:
+            pass
+
+    gt = translate_with_google(clean, target_lang="en", source_lang="auto")
+    return _clean_translated_query(gt)

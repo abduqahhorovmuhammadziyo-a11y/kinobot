@@ -260,6 +260,7 @@ def get_user_game_profile(connect: Callable, user_id: int) -> dict:
     info["quiz_used_today"] = limits.get("quiz", 0)
     info["box_used_today"] = limits.get("box", 0)
     info["game_tokens_today"] = limits.get("game_tok", 0)
+    info["quiz_tokens_today"] = limits.get("quiz_tok", 0)
     return info
 
 
@@ -406,14 +407,12 @@ def get_next_emoji_puzzle(connect: Callable, user_id: int) -> dict | None:
 def submit_emoji_answer(connect: Callable, add_tokens_fn: Callable, user_id: int,
                         puzzle_id: int, selected_index: int,
                         reward_tokens: int = 1, xp_reward: int = 15,
+                        daily_source_limit: int | None = None,
                         daily_token_cap: int | None = None) -> dict | None:
     now = int(time.time())
     conn = connect()
     cur = conn.cursor()
-    cur.execute("SELECT 1 FROM emoji_attempts WHERE user_id = ? AND puzzle_id = ?", (user_id, puzzle_id))
-    if cur.fetchone():
-        conn.close()
-        return None
+    cur.execute("BEGIN IMMEDIATE")
     cur.execute(
         "SELECT options_json, correct_index, movie_code FROM emoji_puzzles WHERE id = ?",
         (puzzle_id,),
@@ -428,9 +427,13 @@ def submit_emoji_answer(connect: Callable, add_tokens_fn: Callable, user_id: int
     is_correct = 1 if int(selected_index) == correct_index else 0
 
     cur.execute(
-        "INSERT INTO emoji_attempts (user_id, puzzle_id, is_correct, answered_at) VALUES (?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO emoji_attempts (user_id, puzzle_id, is_correct, answered_at) VALUES (?, ?, ?, ?)",
         (user_id, puzzle_id, is_correct, now),
     )
+    if cur.rowcount == 0:
+        conn.rollback()
+        conn.close()
+        return None
     xp_earned = xp_reward if is_correct else 3
     _add_xp_tx(cur, user_id, xp_earned, win_delta=is_correct, now=now)
     conn.commit()
@@ -442,6 +445,8 @@ def submit_emoji_answer(connect: Callable, add_tokens_fn: Callable, user_id: int
         tokens_earned = grant_capped_game_tokens(
             connect, add_tokens_fn, user_id, reward_tokens, "emoji_correct",
             daily_token_cap=daily_token_cap,
+            source_kind="quiz_tok" if daily_source_limit is not None else None,
+            source_limit=daily_source_limit,
         )
         cap_reached = tokens_earned < reward_tokens
 

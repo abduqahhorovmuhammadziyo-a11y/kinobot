@@ -13,6 +13,7 @@ from config import (
     TOKEN_EMOJI,
     TOKEN_NAME,
     FREE_DAILY_QUIZ_LIMIT,
+    QUIZ_DAILY_TOKEN_LIMIT,
     FREE_DAILY_BOX_LIMIT,
     PREMIUM_BOX_LIMITS,
     PREMIUM_TOKEN_MULTIPLIER,
@@ -96,6 +97,8 @@ def _hub_text_and_kb(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     box_left = max(0, box_limit - gp["box_used_today"])
     tok_used = gp.get("game_tokens_today", 0)
     tok_left = max(0, DAILY_GAME_TOKEN_CAP - tok_used)
+    qtok_used = gp.get("quiz_tokens_today", 0)
+    qtok_left = max(0, QUIZ_DAILY_TOKEN_LIMIT - qtok_used)
     xp_next = f"/{gp['next_xp']}" if gp["next_xp"] else " (MAX)"
 
     if tier > 0:
@@ -109,7 +112,7 @@ def _hub_text_and_kb(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         f"Unvon: {gp['emoji']} <b>{gp['title']}</b> ({gp['xp']}{xp_next} XP)\n"
         f"{TOKEN_EMOJI} Balans: <b>{balance} {TOKEN_NAME}</b> • 🏆 G'alabalar: <b>{gp['wins']}</b>\n"
         f"{energy_line}\n"
-        f"🪙 Bugungi o'yin tokenlari: <b>{tok_left}/{DAILY_GAME_TOKEN_CAP}</b> qoldi\n"
+        f"🪙 Bugungi o'yin tokenlari: <b>{tok_left}/{DAILY_GAME_TOKEN_CAP}</b> (savollardan: <b>{qtok_left}/{QUIZ_DAILY_TOKEN_LIMIT}</b>)\n"
         f"🎁 Bugungi Sirli Qutilar: <b>{box_left}/{box_limit}</b>\n\n"
         "O'yinni tanlang va token + XP yig'ing 👇"
     )
@@ -230,6 +233,7 @@ async def emoji_answer_callback(callback: CallbackQuery):
     res = submit_emoji_answer(
         uid, int(pid_str), int(idx_str),
         reward_tokens=reward, xp_reward=XP_PER_CORRECT,
+        daily_source_limit=QUIZ_DAILY_TOKEN_LIMIT,
         daily_token_cap=DAILY_GAME_TOKEN_CAP,
     )
     if res is None:
@@ -246,7 +250,7 @@ async def emoji_answer_callback(callback: CallbackQuery):
             verdict = (
                 f"✅ <b>To'g'ri topdingiz!</b>\n"
                 f"⚡ <b>+{res['xp_earned']} XP</b> qo'shildi! "
-                f"(Kunlik o'yin token limiti tugagan: {DAILY_GAME_TOKEN_CAP}/{DAILY_GAME_TOKEN_CAP} {TOKEN_EMOJI})"
+                f"(Kunlik savol token limiti tugagan: {QUIZ_DAILY_TOKEN_LIMIT}/{QUIZ_DAILY_TOKEN_LIMIT} {TOKEN_EMOJI})"
             )
     else:
         verdict = (
@@ -745,7 +749,7 @@ def _admin_battles_view() -> tuple[str, InlineKeyboardMarkup]:
     return "🔥 <b>Kino Battle boshqaruvi</b>\n\n" + "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-@router.message(Command("addbattle"), default_state)
+@router.message(Command("addbattle"), F.chat.type == "private", default_state)
 async def admin_battle_command(message: Message, command: CommandObject):
     if message.from_user.id not in ADMIN_IDS:
         return

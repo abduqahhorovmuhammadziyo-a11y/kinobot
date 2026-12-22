@@ -25,7 +25,7 @@ CHANNEL_2 = os.getenv("CHANNEL_2", "@rekuzfilm")
 # 3-kanal: tekshirish uchun bot shu kanalda ADMIN bo'lishi shart
 CHANNEL_3 = os.getenv("CHANNEL_3", "@Graf_noll")
 CHANNEL_3_URL = os.getenv("CHANNEL_3_URL", "https://t.me/Graf_noll")
-ANNOUNCE_CHANNEL = os.getenv("ANNOUNCE_CHANNEL", "@httpts_uzfilm")
+ANNOUNCE_CHANNEL = os.getenv("ANNOUNCE_CHANNEL", "").strip()
 MOVIE_STORAGE_CHANNEL_ID = int(os.getenv("MOVIE_STORAGE_CHANNEL_ID", "-1004476807027"))
 SERIES_STORAGE_CHANNEL_ID = int(os.getenv("SERIES_STORAGE_CHANNEL_ID", "-1004449497780"))
 ADMIN_IDS = _int_list(os.getenv("ADMIN_IDS", ""), [8468558516])
@@ -74,10 +74,12 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "ge
 
 # ============ O'YINLAR MARKAZI VA GAMIFIKATSIYA ============
 FREE_DAILY_QUIZ_LIMIT = 5
+QUIZ_DAILY_TOKEN_LIMIT = 1
 FREE_DAILY_BOX_LIMIT = 1
 PREMIUM_BOX_LIMITS = {1: 2, 2: 2, 3: 2}
 PREMIUM_TOKEN_MULTIPLIER = 1
 DAILY_GAME_TOKEN_CAP = 5
+PROMO_DISCOUNT_CHOICES = (30, 50, 70)
 GROUP_DAILY_TOKEN_LIMIT = 2
 GROUP_GAME_COOLDOWN_SECONDS = 20
 DUEL_DAILY_TOKEN_LIMIT = 2

@@ -11,12 +11,16 @@ def init_premium_tables(cur):
             code TEXT PRIMARY KEY,
             days INTEGER NOT NULL DEFAULT 0,
             tokens INTEGER NOT NULL DEFAULT 0,
+            discount_percent INTEGER NOT NULL DEFAULT 0,
             max_uses INTEGER NOT NULL DEFAULT 1,
             used_count INTEGER NOT NULL DEFAULT 0,
             expires_at INTEGER,
             created_at INTEGER NOT NULL
         )
     """)
+    cur.execute("PRAGMA table_info(promo_codes)")
+    if "discount_percent" not in {row[1] for row in cur.fetchall()}:
+        cur.execute("ALTER TABLE promo_codes ADD COLUMN discount_percent INTEGER NOT NULL DEFAULT 0")
     cur.execute("""
         CREATE TABLE IF NOT EXISTS promo_redemptions (
             code TEXT NOT NULL,
@@ -25,6 +29,24 @@ def init_premium_tables(cur):
             PRIMARY KEY (code, user_id)
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_discounts (
+            user_id INTEGER PRIMARY KEY,
+            code TEXT NOT NULL,
+            percent INTEGER NOT NULL,
+            applied_at INTEGER NOT NULL,
+            used INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+
+
+def calc_discounted_price(amount: int, percent: int, minimum: int = 1) -> int:
+    """Chegirma foizini hisoblab, kamida `minimum` qaytaradi."""
+    base = max(0, int(amount or 0))
+    pct = max(0, min(int(percent or 0), 95))
+    if base <= 0 or pct <= 0:
+        return base
+    return max(minimum, int(round(base * (100 - pct) / 100)))
 
 
 def normalize_promo_code(raw: str) -> str:
@@ -33,16 +55,19 @@ def normalize_promo_code(raw: str) -> str:
 
 
 def create_promo_code(connect: Callable, code: str, days: int = 0, tokens: int = 0,
-                      max_uses: int = 1, expires_at: int | None = None) -> str | None:
+                      max_uses: int = 1, expires_at: int | None = None,
+                      discount_percent: int = 0) -> str | None:
     clean = normalize_promo_code(code)
-    if not clean or (days <= 0 and tokens <= 0) or max_uses <= 0:
+    pct = max(0, min(int(discount_percent or 0), 95))
+    if not clean or (days <= 0 and tokens <= 0 and pct <= 0) or max_uses <= 0:
         return None
     conn = connect()
     cur = conn.cursor()
     cur.execute(
-        "INSERT OR REPLACE INTO promo_codes (code, days, tokens, max_uses, used_count, expires_at, created_at) "
-        "VALUES (?, ?, ?, ?, 0, ?, ?)",
-        (clean, max(0, int(days)), max(0, int(tokens)), int(max_uses), expires_at, int(time.time())),
+        "INSERT OR REPLACE INTO promo_codes "
+        "(code, days, tokens, discount_percent, max_uses, used_count, expires_at, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+        (clean, max(0, int(days)), max(0, int(tokens)), pct, int(max_uses), expires_at, int(time.time())),
     )
     conn.commit()
     conn.close()
@@ -53,7 +78,7 @@ def list_promo_codes(connect: Callable, limit: int = 20) -> list[dict]:
     conn = connect()
     cur = conn.cursor()
     cur.execute(
-        "SELECT code, days, tokens, max_uses, used_count, expires_at, created_at "
+        "SELECT code, days, tokens, discount_percent, max_uses, used_count, expires_at, created_at "
         "FROM promo_codes ORDER BY created_at DESC LIMIT ?",
         (limit,),
     )
@@ -64,10 +89,11 @@ def list_promo_codes(connect: Callable, limit: int = 20) -> list[dict]:
             "code": r[0],
             "days": r[1],
             "tokens": r[2],
-            "max_uses": r[3],
-            "used_count": r[4],
-            "expires_at": r[5],
-            "created_at": r[6],
+            "discount_percent": r[3] or 0,
+            "max_uses": r[4],
+            "used_count": r[5],
+            "expires_at": r[6],
+            "created_at": r[7],
         }
         for r in rows
     ]
@@ -86,6 +112,32 @@ def delete_promo_code(connect: Callable, code: str) -> bool:
     return removed
 
 
+def get_active_discount(connect: Callable, user_id: int) -> dict | None:
+    """Foydalanuvchida faol (hali ishlatilmagan) chegirmali promokodni qaytaradi."""
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT code, percent, applied_at FROM user_discounts WHERE user_id = ? AND used = 0 AND percent > 0",
+        (user_id,),
+    )
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        return None
+    return {"code": row[0], "percent": int(row[1]), "applied_at": row[2]}
+
+
+def consume_active_discount(connect: Callable, user_id: int) -> bool:
+    """Foydalanuvchining faol chegirmasini ishlatilgan deb belgilaydi."""
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute("UPDATE user_discounts SET used = 1 WHERE user_id = ? AND used = 0", (user_id,))
+    changed = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
+
+
 def redeem_promo_code(connect: Callable, add_tokens_tx: Callable, apply_premium_fn: Callable,
                       user_id: int, code: str) -> dict:
     clean = normalize_promo_code(code)
@@ -95,14 +147,15 @@ def redeem_promo_code(connect: Callable, add_tokens_tx: Callable, apply_premium_
     conn = connect()
     cur = conn.cursor()
     cur.execute(
-        "SELECT days, tokens, max_uses, used_count, expires_at FROM promo_codes WHERE code = ?",
+        "SELECT days, tokens, discount_percent, max_uses, used_count, expires_at FROM promo_codes WHERE code = ?",
         (clean,),
     )
     row = cur.fetchone()
     if not row:
         conn.close()
         return {"ok": False, "reason": "not_found"}
-    days, tokens, max_uses, used_count, expires_at = row
+    days, tokens, discount_percent, max_uses, used_count, expires_at = row
+    discount_percent = int(discount_percent or 0)
     if expires_at is not None and expires_at <= now:
         conn.close()
         return {"ok": False, "reason": "expired"}
@@ -134,6 +187,13 @@ def redeem_promo_code(connect: Callable, add_tokens_tx: Callable, apply_premium_
     balance = None
     if tokens > 0:
         balance = add_tokens_tx(cur, user_id, tokens, f"promo_{clean}", now)
+    if discount_percent > 0:
+        cur.execute(
+            "INSERT INTO user_discounts (user_id, code, percent, applied_at, used) VALUES (?, ?, ?, ?, 0) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "code = excluded.code, percent = excluded.percent, applied_at = excluded.applied_at, used = 0",
+            (user_id, clean, discount_percent, now),
+        )
 
     conn.commit()
     conn.close()
@@ -142,6 +202,7 @@ def redeem_promo_code(connect: Callable, add_tokens_tx: Callable, apply_premium_
         "code": clean,
         "days": days,
         "tokens": tokens,
+        "discount_percent": discount_percent,
         "expires_at": expires_premium,
         "balance": balance,
     }

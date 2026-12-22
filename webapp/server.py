@@ -97,11 +97,25 @@ async def api_bootstrap(request: web.Request) -> web.Response:
     gp = db.get_user_game_profile(uid)
     st = db.get_user_profile_stats(uid)
     missing = await _missing_sponsors_for_user(request, user, bypass_cache=False)
+    discount = db.get_active_discount(uid)
+    pct = discount["percent"] if discount else 0
 
     plans = [
         {"days": 1, "name": "1 kunlik Sinov", "emoji": "⚡", "price": 0, "stars": 0, "tokens": config.TRIAL_DAY_TOKEN_COST},
     ] + [
-        {"days": days, **p} for days, p in config.PREMIUM_PLANS.items()
+        {
+            "days": days,
+            "name": p["name"],
+            "emoji": p["emoji"],
+            "price": db.calc_discounted_price(p["price"], pct, minimum=100) if pct else p["price"],
+            "orig_price": p["price"],
+            "stars": db.calc_discounted_price(p["stars"], pct, minimum=1) if pct else p["stars"],
+            "orig_stars": p["stars"],
+            "tokens": db.calc_discounted_price(p["tokens"], pct, minimum=1) if pct else p["tokens"],
+            "orig_tokens": p["tokens"],
+            "discount_percent": pct,
+        }
+        for days, p in config.PREMIUM_PLANS.items()
     ]
 
     return web.json_response({
@@ -114,6 +128,7 @@ async def api_bootstrap(request: web.Request) -> web.Response:
             "tokens": db.get_tokens(uid),
             "rank": gp,
             "stats": st,
+            "active_discount": discount,
         },
         "bot_username": request.app.get("bot_username") or "",
         "card_number": config.CARD_NUMBER,
@@ -121,6 +136,8 @@ async def api_bootstrap(request: web.Request) -> web.Response:
         "plans": plans,
         "genres": [{"key": k, "label": lbl} for k, lbl in GENRE_CHOICES],
         "daily_quiz_limit": config.FREE_DAILY_QUIZ_LIMIT,
+        "quiz_daily_token_limit": config.QUIZ_DAILY_TOKEN_LIMIT,
+        "daily_game_token_cap": config.DAILY_GAME_TOKEN_CAP,
         "box_limit": _box_limit(uid),
         "subscription_ok": len(missing) == 0,
         "missing_sponsors": [{"id": sp["id"], "title": sp["title"], "url": sp["url"]} for sp in missing],
@@ -390,6 +407,10 @@ async def api_games_state(request: web.Request) -> web.Response:
         "energy_unlimited": prem,
         "energy_left": None if prem else max(0, config.FREE_DAILY_QUIZ_LIMIT - gp["quiz_used_today"]),
         "energy_limit": config.FREE_DAILY_QUIZ_LIMIT,
+        "quiz_tokens_left": max(0, config.QUIZ_DAILY_TOKEN_LIMIT - gp.get("quiz_tokens_today", 0)),
+        "quiz_tokens_limit": config.QUIZ_DAILY_TOKEN_LIMIT,
+        "game_tokens_left": max(0, config.DAILY_GAME_TOKEN_CAP - gp.get("game_tokens_today", 0)),
+        "game_tokens_limit": config.DAILY_GAME_TOKEN_CAP,
         "box_left": max(0, box_limit - gp["box_used_today"]),
         "box_limit": box_limit,
         "emoji_puzzle": puzzle,
@@ -403,8 +424,13 @@ async def api_games_quiz(request: web.Request) -> web.Response:
     user = _require_user(request)
     uid = user["user_id"]
     body = await request.json()
-    qid = int(body.get("question_id", 0))
-    selected = int(body.get("selected_index", -1))
+    try:
+        qid = int(body.get("question_id", 0))
+        selected = int(body.get("selected_index", -1))
+    except (ValueError, TypeError):
+        return web.json_response({"ok": False, "reason": "invalid_input"}, status=400)
+    if qid <= 0 or selected < 0:
+        return web.json_response({"ok": False, "reason": "invalid_input"}, status=400)
 
     prem = _is_premium(uid)
     if not prem:
@@ -415,6 +441,7 @@ async def api_games_quiz(request: web.Request) -> web.Response:
     reward = config.PREMIUM_TOKEN_MULTIPLIER if prem else 1
     res = db.submit_quiz_answer(
         uid, qid, selected, reward_tokens=reward, streak_bonus=2,
+        daily_source_limit=config.QUIZ_DAILY_TOKEN_LIMIT,
         daily_token_cap=config.DAILY_GAME_TOKEN_CAP,
     )
     if res is None:
@@ -439,8 +466,13 @@ async def api_games_emoji(request: web.Request) -> web.Response:
     user = _require_user(request)
     uid = user["user_id"]
     body = await request.json()
-    puzzle_id = int(body.get("puzzle_id", 0))
-    selected = int(body.get("selected_index", -1))
+    try:
+        puzzle_id = int(body.get("puzzle_id", 0))
+        selected = int(body.get("selected_index", -1))
+    except (ValueError, TypeError):
+        return web.json_response({"ok": False, "reason": "invalid_input"}, status=400)
+    if puzzle_id <= 0 or selected < 0:
+        return web.json_response({"ok": False, "reason": "invalid_input"}, status=400)
 
     prem = _is_premium(uid)
     if not prem:
@@ -451,6 +483,7 @@ async def api_games_emoji(request: web.Request) -> web.Response:
     reward = config.PREMIUM_TOKEN_MULTIPLIER if prem else 1
     res = db.submit_emoji_answer(
         uid, puzzle_id, selected, reward_tokens=reward, xp_reward=config.XP_PER_CORRECT,
+        daily_source_limit=config.QUIZ_DAILY_TOKEN_LIMIT,
         daily_token_cap=config.DAILY_GAME_TOKEN_CAP,
     )
     if res is None:
@@ -503,19 +536,26 @@ async def api_premium_buy_tokens(request: web.Request) -> web.Response:
     uid = user["user_id"]
     body = await request.json()
     days = int(body.get("days", 0))
+    consume_disc = False
     if days == 1:
         cost = config.TRIAL_DAY_TOKEN_COST
         if _is_premium(uid):
             return web.json_response({"ok": False, "reason": "already_premium"}, status=400)
     elif days in config.PREMIUM_PLANS:
-        cost = config.PREMIUM_PLANS[days]["tokens"]
+        base_cost = config.PREMIUM_PLANS[days]["tokens"]
+        discount = db.get_active_discount(uid)
+        if discount and discount["percent"] > 0:
+            cost = db.calc_discounted_price(base_cost, discount["percent"], minimum=1)
+            consume_disc = True
+        else:
+            cost = base_cost
     else:
         raise web.HTTPBadRequest()
 
-    res = db.spend_tokens_for_premium(uid, cost, days, 1)
+    res = db.spend_tokens_for_premium(uid, cost, days, 1, consume_discount=consume_disc)
     if res is None:
         return web.json_response({"ok": False, "reason": "insufficient_tokens", "need": cost}, status=400)
-    return web.json_response({"ok": True, "days": days, **res})
+    return web.json_response({"ok": True, "days": days, "cost": cost, **res})
 
 
 async def api_promo(request: web.Request) -> web.Response:

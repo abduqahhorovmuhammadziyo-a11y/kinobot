@@ -154,3 +154,79 @@ def format_card_badges(item: dict, rating_stats: dict | None = None) -> str:
     if not parts:
         return ""
     return "\n\n" + " • ".join(parts)
+
+
+def _truncate_html_safe(text: str, room: int) -> str:
+    """HTML teglarini buzmasdan matnni `room` belgiga qisqartiradi."""
+    if len(text) <= room:
+        return text
+    limit = max(room - 1, 0)
+    cut = text[:limit]
+    # Oxirida tugallanmagan `<...` teg qolib ketgan bo'lsa kesib tashlaymiz
+    last_lt = cut.rfind("<")
+    last_gt = cut.rfind(">")
+    if last_lt > last_gt:
+        cut = cut[:last_lt]
+    # Ochiq qolgan `&...;` entity qismini kesib tashlaymiz
+    last_amp = cut.rfind("&")
+    last_semi = cut.rfind(";")
+    if last_amp > last_semi and len(cut) - last_amp <= 10:
+        cut = cut[:last_amp]
+    # Yopilmagan oddiy HTML teglarini teskari tartibda yopamiz
+    stack: list[str] = []
+    for m in re.finditer(r"<(/?)([a-zA-Z0-9]+)(?:\s[^>]*)?>", cut):
+        is_close, tag = m.group(1) == "/", m.group(2).lower()
+        if is_close:
+            if tag in stack:
+                while stack:
+                    top = stack.pop()
+                    if top == tag:
+                        break
+        else:
+            stack.append(tag)
+    closing = "".join(f"</{t}>" for t in reversed(stack))
+    while cut and len(cut) + 1 + len(closing) > room:
+        cut = cut[:-1]
+        last_lt = cut.rfind("<")
+        last_gt = cut.rfind(">")
+        if last_lt > last_gt:
+            cut = cut[:last_lt]
+    return cut.rstrip() + "…" + closing
+
+
+def append_movie_footer(info: str, code: str, bot_username: str | None = None,
+                        max_len: int = 1024) -> str:
+    """Kino/serial ma'lumotlarining eng pastiga kino kodi va bot manzilini qo'shadi (takrorlamasdan)."""
+    clean_code = str(code or "").strip()
+    uname = (bot_username or "").strip().lstrip("@")
+    footer_lines = []
+    if clean_code:
+        footer_lines.append(f"🔢 Kino kodi: <code>{escape(clean_code)}</code>")
+    if uname:
+        footer_lines.append(f"🤖 Bot: @{uname}")
+    base = (info or "").rstrip()
+    if not footer_lines:
+        return _truncate_html_safe(base, max_len)
+
+    has_code = (
+        not clean_code
+        or f"<code>{escape(clean_code)}</code>" in base
+        or re.search(rf"(?:kino\s+kodi|kod)\s*:\s*{re.escape(clean_code)}\b", strip_html(base), re.IGNORECASE) is not None
+    )
+    has_bot = (not uname) or (f"@{uname}".lower() in base.lower())
+    if has_code and has_bot:
+        return _truncate_html_safe(base, max_len)
+
+    missing_lines = []
+    if clean_code and not has_code:
+        missing_lines.append(f"🔢 Kino kodi: <code>{escape(clean_code)}</code>")
+    if uname and not has_bot:
+        missing_lines.append(f"🤖 Bot: @{uname}")
+
+    footer = "\n\n" + "\n".join(missing_lines)
+    room = max_len - len(footer)
+    if room <= 0:
+        return footer.strip()[:max_len]
+    if len(base) > room:
+        base = _truncate_html_safe(base, room)
+    return base + footer

@@ -12,7 +12,11 @@ from config import (
     TMDB_AUTO_TRANSLATE,
     TMDB_DEFAULT_CONTENT_LANGUAGE,
 )
-from services.translator import translate_country_name, translate_movie_text_to_uz
+from services.translator import (
+    translate_country_name,
+    translate_movie_text_to_uz,
+    translate_query_to_en,
+)
 
 TMDB_BASE = "https://api.themoviedb.org/3"
 TMDB_IMG_BASE = "https://image.tmdb.org/t/p/w780"
@@ -398,17 +402,30 @@ def _search_tmdb_candidates_sync(query: str, kind: str = "movie", api_key: str =
             "details": details,
         }]
 
+    orig_query = parsed["query"]
+    en_query = translate_query_to_en(orig_query)
+    search_queries: list[str] = []
+    if en_query:
+        search_queries.append(en_query)
+    if orig_query and orig_query.casefold() not in {q.casefold() for q in search_queries}:
+        search_queries.append(orig_query)
+
     raw_results = []
-    for lang in ("uz-UZ", "ru-RU", "en-US"):
-        params = {"query": parsed["query"], "language": lang, "include_adult": "false"}
-        if parsed["year"]:
-            year_param = "first_air_date_year" if endpoint == "tv" else "year"
-            params[year_param] = parsed["year"]
-        req = build_tmdb_request(f"/search/{endpoint}", params, api_key=key)
-        data = _http_get_json(req)
-        results = (data or {}).get("results") or []
-        if results:
-            raw_results = results
+    used_query = orig_query
+    for q_try in search_queries:
+        for lang in ("uz-UZ", "ru-RU", "en-US"):
+            params = {"query": q_try, "language": lang, "include_adult": "false"}
+            if parsed["year"]:
+                year_param = "first_air_date_year" if endpoint == "tv" else "year"
+                params[year_param] = parsed["year"]
+            req = build_tmdb_request(f"/search/{endpoint}", params, api_key=key)
+            data = _http_get_json(req)
+            results = (data or {}).get("results") or []
+            if results:
+                raw_results = results
+                used_query = q_try
+                break
+        if raw_results:
             break
 
     candidates: list[dict] = []
@@ -434,6 +451,7 @@ def _search_tmdb_candidates_sync(query: str, kind: str = "movie", api_key: str =
             "poster_url": f"{TMDB_IMG_BASE}{poster_path}" if poster_path else None,
             "kind": effective_kind,
             "direct": False,
+            "search_query": used_query,
         })
     return candidates
 

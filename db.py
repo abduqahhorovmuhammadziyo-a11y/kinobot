@@ -225,6 +225,23 @@ def init_db():
         cur.execute("ALTER TABLE payment_requests ADD COLUMN tier INTEGER NOT NULL DEFAULT 1")
     if "days" not in pr_cols:
         cur.execute("ALTER TABLE payment_requests ADD COLUMN days INTEGER NOT NULL DEFAULT 30")
+    if "amount" not in pr_cols:
+        cur.execute("ALTER TABLE payment_requests ADD COLUMN amount INTEGER")
+    if "discount_code" not in pr_cols:
+        cur.execute("ALTER TABLE payment_requests ADD COLUMN discount_code TEXT")
+    if "discount_percent" not in pr_cols:
+        cur.execute("ALTER TABLE payment_requests ADD COLUMN discount_percent INTEGER NOT NULL DEFAULT 0")
+    # Admin paneldan boshqariladigan kino reklama / e'lon kanallari
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS announce_channels (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL UNIQUE,
+            username TEXT,
+            title TEXT NOT NULL,
+            url TEXT,
+            added_at INTEGER NOT NULL
+        )
+    """)
     for table in ("movies", "series"):
         cur.execute(f"PRAGMA table_info({table})")
         if "premium_level" not in [row[1] for row in cur.fetchall()]:
@@ -935,12 +952,16 @@ def count_ad_passed(version: int) -> int:
 
 
 # ============ KARTA ORQALI TO'LOV CHEKLARI ============
-def create_payment_request(user_id: int, file_id: str, tier: int = 1, days: int = 30) -> int:
+def create_payment_request(user_id: int, file_id: str, tier: int = 1, days: int = 30,
+                           amount: int | None = None, discount_code: str | None = None,
+                           discount_percent: int = 0) -> int:
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO payment_requests (user_id, file_id, status, created_at, tier, days) VALUES (?, ?, 'pending', ?, ?, ?)",
-        (user_id, file_id, int(time.time()), tier, int(days))
+        "INSERT INTO payment_requests "
+        "(user_id, file_id, status, created_at, tier, days, amount, discount_code, discount_percent) "
+        "VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
+        (user_id, file_id, int(time.time()), tier, int(days), amount, discount_code, int(discount_percent or 0))
     )
     req_id = cur.lastrowid
     conn.commit()
@@ -986,13 +1007,22 @@ def approve_payment_request(req_id: int, default_days: int = 30):
     if cur.rowcount == 0:
         conn.close()
         return None
-    cur.execute("SELECT user_id, tier, COALESCE(days, ?) FROM payment_requests WHERE id = ?", (default_days, req_id))
-    user_id, tier, days = cur.fetchone()
+    cur.execute(
+        "SELECT user_id, tier, COALESCE(days, ?), amount, discount_code, COALESCE(discount_percent, 0) "
+        "FROM payment_requests WHERE id = ?",
+        (default_days, req_id),
+    )
+    user_id, tier, days, amount, discount_code, discount_percent = cur.fetchone()
     days = int(days or default_days)
     new_expiry, new_tier = _apply_premium(cur, user_id, days, tier, now)
+    if discount_percent and discount_percent > 0:
+        cur.execute("UPDATE user_discounts SET used = 1 WHERE user_id = ? AND used = 0", (user_id,))
     conn.commit()
     conn.close()
-    return {"user_id": user_id, "expires_at": new_expiry, "tier": new_tier, "days": days}
+    return {
+        "user_id": user_id, "expires_at": new_expiry, "tier": new_tier, "days": days,
+        "amount": amount, "discount_code": discount_code, "discount_percent": discount_percent,
+    }
 
 
 def reject_payment_request(req_id: int, status: str = "rejected"):
@@ -1213,7 +1243,8 @@ def get_total_tokens() -> int:
     return total
 
 
-def spend_tokens_for_premium(user_id: int, cost: int, days: int, tier: int):
+def spend_tokens_for_premium(user_id: int, cost: int, days: int, tier: int,
+                             consume_discount: bool = False):
     """Tokenlarni yechib, premiumni BITTA tranzaksiyada beradi/uzaytiradi.
     {'expires_at', 'tier', 'balance'} qaytaradi; token yetarli bo'lmasa None."""
     conn = sqlite3.connect(DB_NAME)
@@ -1231,6 +1262,8 @@ def spend_tokens_for_premium(user_id: int, cost: int, days: int, tier: int):
         (user_id, -cost, f"premium_tier_{tier}", now)
     )
     expiry, new_tier = _apply_premium(cur, user_id, days, tier, now)
+    if consume_discount:
+        cur.execute("UPDATE user_discounts SET used = 1 WHERE user_id = ? AND used = 0", (user_id,))
     cur.execute("SELECT tokens FROM wallets WHERE user_id = ?", (user_id,))
     balance = cur.fetchone()[0]
     conn.commit()
@@ -1348,6 +1381,57 @@ def count_users_without_source() -> int:
     count = cur.fetchone()[0]
     conn.close()
     return count
+
+
+# ============ E'LON (KINO REKLAMA) KANALLARI ============
+def add_announce_channel(chat_id: int, username: str | None, title: str, url: str | None = None) -> int:
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO announce_channels (chat_id, username, title, url, added_at) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(chat_id) DO UPDATE SET "
+        "username = excluded.username, title = excluded.title, url = COALESCE(excluded.url, announce_channels.url)",
+        (int(chat_id), username, (title or str(chat_id)).strip()[:100], url, int(time.time())),
+    )
+    cur.execute("SELECT id FROM announce_channels WHERE chat_id = ?", (int(chat_id),))
+    cid = cur.fetchone()[0]
+    conn.commit()
+    conn.close()
+    return cid
+
+
+def list_announce_channels() -> list[dict]:
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute("SELECT id, chat_id, username, title, url, added_at FROM announce_channels ORDER BY id ASC")
+    rows = cur.fetchall()
+    conn.close()
+    return [
+        {"id": r[0], "chat_id": r[1], "username": r[2], "title": r[3], "url": r[4], "added_at": r[5]}
+        for r in rows
+    ]
+
+
+def get_announce_channel(channel_id: int) -> dict | None:
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute("SELECT id, chat_id, username, title, url, added_at FROM announce_channels WHERE id = ?", (int(channel_id),))
+    r = cur.fetchone()
+    conn.close()
+    if not r:
+        return None
+    return {"id": r[0], "chat_id": r[1], "username": r[2], "title": r[3], "url": r[4], "added_at": r[5]}
+
+
+def delete_announce_channel(channel_id: int) -> bool:
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM announce_channels WHERE id = ?", (int(channel_id),))
+    removed = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return removed
 
 
 # ============ HOMIY KANALLAR / GURUHLAR ============
@@ -1885,10 +1969,13 @@ def get_next_quiz_for_user(user_id: int) -> dict | None:
 
 def submit_quiz_answer(user_id: int, question_id: int, selected_index: int,
                        reward_tokens: int = 1, streak_bonus: int = 2,
+                       daily_source_limit: int | None = None,
                        daily_token_cap: int | None = None) -> dict | None:
     return _quiz.submit_quiz_answer(
         connect, add_tokens, user_id, question_id, selected_index,
-        reward_tokens, streak_bonus, daily_token_cap=daily_token_cap,
+        reward_tokens, streak_bonus,
+        daily_source_limit=daily_source_limit,
+        daily_token_cap=daily_token_cap,
     )
 
 
@@ -1948,10 +2035,13 @@ def get_next_emoji_puzzle(user_id: int) -> dict | None:
 
 def submit_emoji_answer(user_id: int, puzzle_id: int, selected_index: int,
                         reward_tokens: int = 1, xp_reward: int = 15,
+                        daily_source_limit: int | None = None,
                         daily_token_cap: int | None = None) -> dict | None:
     return _games.submit_emoji_answer(
         connect, add_tokens, user_id, puzzle_id, selected_index,
-        reward_tokens, xp_reward, daily_token_cap=daily_token_cap,
+        reward_tokens, xp_reward,
+        daily_source_limit=daily_source_limit,
+        daily_token_cap=daily_token_cap,
     )
 
 
@@ -2016,9 +2106,17 @@ def get_global_xp_leaderboard(limit: int = 10) -> list[dict]:
 
 
 # ============ PROMOKODLAR, SOVG'A VA TELEGRAM STARS ============
+def calc_discounted_price(amount: int, percent: int, minimum: int = 1) -> int:
+    return _prem.calc_discounted_price(amount, percent, minimum)
+
+
 def create_promo_code(code: str, days: int = 0, tokens: int = 0,
-                      max_uses: int = 1, expires_at: int | None = None) -> str | None:
-    return _prem.create_promo_code(connect, code, days, tokens, max_uses, expires_at)
+                      max_uses: int = 1, expires_at: int | None = None,
+                      discount_percent: int = 0) -> str | None:
+    return _prem.create_promo_code(
+        connect, code, days, tokens, max_uses, expires_at,
+        discount_percent=discount_percent,
+    )
 
 
 def list_promo_codes(limit: int = 20) -> list[dict]:
@@ -2027,6 +2125,14 @@ def list_promo_codes(limit: int = 20) -> list[dict]:
 
 def delete_promo_code(code: str) -> bool:
     return _prem.delete_promo_code(connect, code)
+
+
+def get_active_discount(user_id: int) -> dict | None:
+    return _prem.get_active_discount(connect, user_id)
+
+
+def consume_active_discount(user_id: int) -> bool:
+    return _prem.consume_active_discount(connect, user_id)
 
 
 def redeem_promo_code(user_id: int, code: str) -> dict:

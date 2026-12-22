@@ -21,6 +21,7 @@ from db import (
     toggle_content_subscription,
     add_xp,
     toggle_episode_reaction,
+    list_announce_channels,
 )
 from keyboards.modern import (
     BTN_MENU_HOME,
@@ -127,17 +128,28 @@ async def contact_menu_callback(callback: CallbackQuery):
     if not await _gate_ok(callback.message.chat.id, callback.from_user.id):
         await callback.answer()
         return
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    rows = [
         [
             InlineKeyboardButton(text="⭐ Premium buyurtma", callback_data="w_porder"),
             InlineKeyboardButton(text="📨 Taklif / shikoyat", callback_data="w_feedback"),
         ],
-        [
-            InlineKeyboardButton(text="📂 Barcha kinolar kanali", url=f"https://t.me/{CHANNEL_1.lstrip('@')}"),
-            InlineKeyboardButton(text="🎬 Buyurtmalar kanali", url=f"https://t.me/{CHANNEL_2.lstrip('@')}"),
-        ],
-        [InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu")],
-    ])
+    ]
+    ch_row = []
+    ann = list_announce_channels()
+    if ann:
+        for ch in ann[:2]:
+            url = ch.get("url") or (f"https://t.me/{ch['username']}" if ch.get("username") else None)
+            if url:
+                ch_row.append(InlineKeyboardButton(text=f"📢 {ch['title']}"[:28], url=url))
+    else:
+        if CHANNEL_1:
+            ch_row.append(InlineKeyboardButton(text="📂 Barcha kinolar kanali", url=f"https://t.me/{CHANNEL_1.lstrip('@')}"))
+        if CHANNEL_2:
+            ch_row.append(InlineKeyboardButton(text="🎬 Buyurtmalar kanali", url=f"https://t.me/{CHANNEL_2.lstrip('@')}"))
+    if ch_row:
+        rows.append(ch_row)
+    rows.append([InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="home_menu")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
     await edit_or_send(
         callback,
         "📨 <b>Aloqa va Kino Buyurtma</b>\n\n"
@@ -388,7 +400,7 @@ def _card_keyboard_for(kind: str, code: str, user_id: int):
         return None
     return seasons_keyboard(
         code, series["seasons_count"], user_id=user_id,
-        bot_username=hooks.bot_username, title=series["title"],
+        bot_username=hooks.bot_username, title=series["title"], series=series,
     )
 
 
