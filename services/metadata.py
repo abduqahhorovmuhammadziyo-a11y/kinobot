@@ -230,3 +230,18 @@ def append_movie_footer(info: str, code: str, bot_username: str | None = None,
     if len(base) > room:
         base = _truncate_html_safe(base, room)
     return base + footer
+
+
+def format_storage_caption(info: str, code: str, bot_username: str | None = None,
+                           quality: str | None = None, max_len: int = 1024) -> str:
+    """Saqlash kanalidagi (MOVIE_STORAGE_CHANNEL_ID) video uchun kino ma'lumotlari + sifat + footer."""
+    base = (info or "").rstrip()
+    q = (quality or "").strip()
+    if q and not re.search(rf"sifat:\s*{re.escape(q.lower())}", strip_html(base).lower()):
+        q_line = f"🎞 Sifat: <b>{escape(q)}</b>"
+        m = re.search(r"\n\n(?:🔢 Kino kodi:|🤖 Bot:)", base)
+        if m:
+            base = base[:m.start()].rstrip() + "\n" + q_line + base[m.start():]
+        else:
+            base = (base + "\n" + q_line) if base else q_line
+    return append_movie_footer(base, code, bot_username, max_len=max_len)

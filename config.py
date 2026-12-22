@@ -71,6 +71,8 @@ TMDB_AUTO_TRANSLATE = os.getenv("TMDB_AUTO_TRANSLATE", "1").strip().lower() not 
 TMDB_DEFAULT_CONTENT_LANGUAGE = os.getenv("TMDB_DEFAULT_CONTENT_LANGUAGE", "O'zbekcha").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+FREE_DAILY_AI_LIMIT = int(os.getenv("FREE_DAILY_AI_LIMIT", "5") or 5)
+PREMIUM_DAILY_AI_LIMIT = int(os.getenv("PREMIUM_DAILY_AI_LIMIT", "30") or 30)
 
 # ============ O'YINLAR MARKAZI VA GAMIFIKATSIYA ============
 FREE_DAILY_QUIZ_LIMIT = 5

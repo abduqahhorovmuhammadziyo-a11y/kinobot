@@ -58,6 +58,9 @@ def dashboard_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
 
     rows.extend([
         [
+            InlineKeyboardButton(text="🤖 AI Rejim (Yangi ✨)", callback_data="ai_menu"),
+        ],
+        [
             InlineKeyboardButton(text="🎬 Katalog & Filtr", callback_data="cat_menu"),
             InlineKeyboardButton(text="🔍 Tezkor qidirish", switch_inline_query_current_chat=""),
         ],
@@ -137,12 +140,14 @@ def movie_keyboard(movie: dict, user_id: int | None = None,
         rows.append([_rate_button("movie", code), _fav_button(user_id, "movie", code)])
     extra_row = [
         InlineKeyboardButton(text="🎭 O'xshashlar", callback_data=f"similar:movie:{code}"),
-        _reviews_button("movie", code),
+        InlineKeyboardButton(text="🤖 AI tahlil", callback_data=f"ai_info:movie:{code}"),
     ]
+    rows.append(extra_row)
+    foot_row = [_reviews_button("movie", code)]
     share_btn = _share_button(code, movie.get("title", f"#{code}"), bot_username)
     if share_btn:
-        extra_row.append(share_btn)
-    rows.append(extra_row)
+        foot_row.append(share_btn)
+    rows.append(foot_row)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -182,12 +187,14 @@ def seasons_keyboard(code: str, seasons_count: int, user_id: int | None = None,
 
     extra_row = [
         InlineKeyboardButton(text="🎭 O'xshashlar", callback_data=f"similar:series:{code}"),
-        _reviews_button("series", code),
+        InlineKeyboardButton(text="🤖 AI tahlil", callback_data=f"ai_info:series:{code}"),
     ]
+    rows.append(extra_row)
+    foot_row = [_reviews_button("series", code)]
     share_btn = _share_button(code, title or f"#{code}", bot_username)
     if share_btn:
-        extra_row.append(share_btn)
-    rows.append(extra_row)
+        foot_row.append(share_btn)
+    rows.append(foot_row)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

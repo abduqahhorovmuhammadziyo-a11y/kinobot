@@ -522,6 +522,27 @@ def count_movies() -> int:
     return count
 
 
+def get_next_free_code(start_code: int = 1001, reserved: set[str] | None = None) -> str:
+    """movies va series jadvallaridagi eng katta raqamli koddan keyingi bo'sh kodni qaytaradi."""
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute("SELECT code FROM movies UNION SELECT code FROM series")
+    nums = []
+    for (raw_code,) in cur.fetchall():
+        s = str(raw_code).strip() if raw_code is not None else ""
+        if s.isdigit():
+            nums.append(int(s))
+    conn.close()
+    if reserved:
+        for raw_code in reserved:
+            s = str(raw_code).strip() if raw_code is not None else ""
+            if s.isdigit():
+                nums.append(int(s))
+    if not nums:
+        return str(start_code)
+    return str(max(nums) + 1)
+
+
 # ============ SERIALLAR ============
 def add_series(code: str, poster_file_id: str, info: str, seasons_count: int, premium_level: int = 0,
                meta: dict | None = None, trailer_video_file_id: str = None, trailer_url: str = None):
@@ -1664,6 +1685,44 @@ def get_latest_content(limit: int = 8, offset: int = 0) -> dict:
     conn.close()
     items = [_content_row_to_dict(k, c, info, lvl, p) for k, c, info, lvl, p in rows]
     return {"items": items, "total": total}
+
+
+def get_catalog_snapshot(limit: int = 120) -> list[dict]:
+    """AI Kino-Maslahatchi uchun mavjud katalogning ixcham ro'yxatini qaytaradi."""
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT kind, code, title, year, genres, language, rating_imdb, duration_min, "
+        "premium_level, views, info FROM ("
+        "  SELECT 'movie' AS kind, code, title, year, genres, language, rating_imdb, duration_min, "
+        "         premium_level, views, info, rowid AS rid FROM movies "
+        "  UNION ALL "
+        "  SELECT 'series' AS kind, code, title, year, genres, language, rating_imdb, duration_min, "
+        "         premium_level, views, info, rowid AS rid FROM series"
+        ") ORDER BY views DESC, rid DESC LIMIT ?",
+        (limit,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    out = []
+    for kind, code, title, year, genres, language, rating_imdb, duration_min, level, views, info in rows:
+        plain = strip_html(info or "")
+        # Footer va ko'p bo'shliqlarni qisqartiramiz
+        plain = re.sub(r"\s+", " ", plain).strip()
+        out.append({
+            "kind": kind,
+            "code": str(code),
+            "title": title or extract_title(info or "", str(code)),
+            "year": year,
+            "genres": genres,
+            "language": language,
+            "rating_imdb": rating_imdb,
+            "duration_min": duration_min,
+            "premium_level": level or 0,
+            "views": views or 0,
+            "summary": plain[:180],
+        })
+    return out
 
 
 # ============ KO'RISHLAR, ESLATMA VA TAHRIRLASH ============

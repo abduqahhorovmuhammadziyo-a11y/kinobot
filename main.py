@@ -7,7 +7,7 @@ from urllib.parse import quote
 from datetime import datetime, timezone, timedelta
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command, CommandObject, StateFilter
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 from aiogram.types import (
     Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery,
     ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, ChatMemberUpdated, ChatJoinRequest,
@@ -69,7 +69,7 @@ from keyboards.modern import (
     compact_user_reply_panel, dashboard_keyboard, movie_keyboard,
     seasons_keyboard, episodes_keyboard, episode_player_keyboard, trailer_buttons,
 )
-from services.metadata import format_card_badges, append_movie_footer
+from services.metadata import format_card_badges, append_movie_footer, format_storage_caption
 from services.hooks import hooks
 from services.tmdb import (
     search_tmdb,
@@ -85,6 +85,8 @@ from handlers.modern import router as modern_router
 from handlers.quiz import router as quiz_router, BTN_QUIZ_ADMIN
 from handlers.games import router as games_router, open_duel_for_user, group_kinogame_command
 from handlers.premium import router as premium_router, BTN_PROMO_ADMIN, BTN_PROMO_ADD_ADMIN
+from handlers.quick_import import router as quick_import_router, BTN_QUICK_IMPORT
+from handlers.ai_mode import router as ai_mode_router
 from webapp.server import start_webapp_runner
 
 bot = Bot(token=BOT_TOKEN)
@@ -93,6 +95,8 @@ dp.include_router(modern_router)
 dp.include_router(quiz_router)
 dp.include_router(games_router)
 dp.include_router(premium_router)
+dp.include_router(quick_import_router)
+dp.include_router(ai_mode_router)
 
 # ============ KIRISH REKLAMASI VA TOKEN HOLATI ============
 AD_OPENED = {}        # {user_id: vaqt}
@@ -154,7 +158,7 @@ ALL_PANEL_BUTTONS = {
     BTN_SOURCES, BTN_SPONSORS, BTN_ANNOUNCE_CHANNELS, BTN_TASK, BTN_ORDER, BTN_ALL_MOVIES,
     BTN_SEARCH, BTN_CATALOG, BTN_TOP, BTN_RANDOM, BTN_FAVORITES, BTN_EDIT_CONTENT,
     BTN_MENU_HOME, BTN_MENU_CATALOG, BTN_MENU_SEARCH, BTN_MENU_PROFILE, BTN_MENU_PREMIUM,
-    BTN_QUIZ_ADMIN, BTN_PROMO_ADMIN, BTN_PROMO_ADD_ADMIN,
+    BTN_QUIZ_ADMIN, BTN_PROMO_ADMIN, BTN_PROMO_ADD_ADMIN, BTN_QUICK_IMPORT,
 }
 SEARCH_CACHE = {}  # {user_id: (query, results)}
 # =====================================
@@ -507,7 +511,29 @@ SPONSOR_CACHE_TTL = 60     # soniya
 SPONSOR_ERR_NOTIFIED = {}  # {homiy_id: oxirgi_xabar_vaqti}
 
 
+def _is_transient_network_error(err: Exception) -> bool:
+    """Vaqtinchalik tarmoq/ulanish uzilishlarini kanal admin-huquqi xatolaridan ajratadi."""
+    if isinstance(err, (TelegramNetworkError, asyncio.TimeoutError, ConnectionError, OSError)):
+        return True
+    msg = str(err).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "clientconnectorerror",
+            "connection reset by peer",
+            "cannot connect to host",
+            "server disconnected",
+            "timeout",
+            "network is unreachable",
+            "bad gateway",
+            "service unavailable",
+        )
+    )
+
+
 async def _notify_sponsor_error(sp: dict, err: Exception):
+    if _is_transient_network_error(err):
+        return
     now = time.time()
     if now - SPONSOR_ERR_NOTIFIED.get(sp["id"], 0) < 3600:
         return
@@ -535,11 +561,22 @@ async def get_missing_sponsors(user_id: int, bypass_cache: bool = False) -> list
         key = (sp["id"], user_id)
         if not bypass_cache and time.time() - SPONSOR_OK_CACHE.get(key, 0) < SPONSOR_CACHE_TTL:
             continue
-        try:
-            m = await bot.get_chat_member(sp["chat_id"], user_id)
-        except Exception as e:
-            print(f"Homiy kanalni tekshirib bo'lmadi ({sp['title']}): {e}")
-            await _notify_sponsor_error(sp, e)
+        m = None
+        last_err = None
+        for attempt in range(2):
+            try:
+                m = await bot.get_chat_member(sp["chat_id"], user_id)
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                if _is_transient_network_error(e) and attempt == 0:
+                    await asyncio.sleep(0.6)
+                    continue
+                break
+        if last_err is not None:
+            print(f"Homiy kanalni tekshirib bo'lmadi ({sp['title']}): {last_err}")
+            await _notify_sponsor_error(sp, last_err)
             continue
         is_member = m.status in ("creator", "administrator", "member") or (
             m.status == "restricted" and getattr(m, "is_member", True)
@@ -676,14 +713,15 @@ async def track_sponsor_join_request(event: ChatJoinRequest):
 def admin_reply_panel() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text=BTN_ADD_MOVIE), KeyboardButton(text=BTN_DEL_MOVIE)],
+            [KeyboardButton(text=BTN_ADD_MOVIE), KeyboardButton(text=BTN_QUICK_IMPORT)],
+            [KeyboardButton(text=BTN_DEL_MOVIE), KeyboardButton(text=BTN_ADD_HD)],
             [KeyboardButton(text=BTN_SERIES_MENU), KeyboardButton(text=BTN_PREMIUM_MENU)],
             [KeyboardButton(text=BTN_STATS), KeyboardButton(text=BTN_BROADCAST)],
-            [KeyboardButton(text=BTN_AD), KeyboardButton(text=BTN_ADD_HD)],
+            [KeyboardButton(text=BTN_AD), KeyboardButton(text=BTN_EDIT_CONTENT)],
             [KeyboardButton(text=BTN_TASK), KeyboardButton(text=BTN_SOURCES)],
             [KeyboardButton(text=BTN_SPONSORS), KeyboardButton(text=BTN_ANNOUNCE_CHANNELS)],
-            [KeyboardButton(text=BTN_EDIT_CONTENT), KeyboardButton(text=BTN_QUIZ_ADMIN)],
-            [KeyboardButton(text=BTN_PROMO_ADMIN), KeyboardButton(text=BTN_PROMO_ADD_ADMIN)],
+            [KeyboardButton(text=BTN_QUIZ_ADMIN), KeyboardButton(text=BTN_PROMO_ADMIN)],
+            [KeyboardButton(text=BTN_PROMO_ADD_ADMIN)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Admin panel"
@@ -2870,7 +2908,7 @@ async def send_hd(callback: CallbackQuery):
         await bot.send_video(
             chat_id=callback.message.chat.id,
             video=movie["hd_video_file_id"],
-            caption=append_movie_footer(movie["info"] + "\n\n🎞 <b>1080p</b>", code, BOT_USERNAME, max_len=1024),
+            caption=format_storage_caption(movie["info"], code, BOT_USERNAME, quality="1080p Full HD", max_len=1024),
             parse_mode="HTML",
             protect_content=not can_forward(user_id, movie["premium_level"])
         )
@@ -3084,7 +3122,8 @@ async def add_movie_video(message: Message, state: FSMContext):
     except Exception as e:
         await message.answer(f"⚠️ Videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
         return
-    await state.update_data(video_file_id=storage_file_id, hd_video_file_id=None,
+    await state.update_data(video_file_id=storage_file_id, video_storage_msg_id=sent.message_id,
+                            hd_video_file_id=None, hd_storage_msg_id=None,
                             auto_poster_id=video_cover_id(message.video))
     await message.answer(
         "🎞 Bu kinoning <b>1080p</b> versiyasi bormi?",
@@ -3133,7 +3172,7 @@ async def add_movie_hd(message: Message, state: FSMContext):
     except Exception as e:
         await message.answer(f"⚠️ Videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
         return
-    await state.update_data(hd_video_file_id=hd_file_id)
+    await state.update_data(hd_video_file_id=hd_file_id, hd_storage_msg_id=sent.message_id)
     await message.answer("✅ 1080p versiya qabul qilindi.")
     await ask_movie_poster(message.chat.id, state)
 
@@ -3378,9 +3417,36 @@ async def add_movie_save(callback: CallbackQuery, state: FSMContext):
     t_vid = data.get("trailer_video_file_id")
     t_url = data.get("trailer_url") or (data.get("tmdb_meta") or {}).get("trailer_url")
     info_with_footer = append_movie_footer(data["info"], data["code"], BOT_USERNAME, max_len=950)
+    hd_file_id = data.get("hd_video_file_id")
+    if data.get("video_storage_msg_id"):
+        try:
+            await bot.edit_message_caption(
+                chat_id=MOVIE_STORAGE_CHANNEL_ID,
+                message_id=data["video_storage_msg_id"],
+                caption=format_storage_caption(
+                    info_with_footer, data["code"], BOT_USERNAME,
+                    quality="720p" if hd_file_id else None, max_len=1024,
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+    if hd_file_id and data.get("hd_storage_msg_id"):
+        try:
+            await bot.edit_message_caption(
+                chat_id=MOVIE_STORAGE_CHANNEL_ID,
+                message_id=data["hd_storage_msg_id"],
+                caption=format_storage_caption(
+                    info_with_footer, data["code"], BOT_USERNAME,
+                    quality="1080p Full HD", max_len=1024,
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
     add_movie(
         data["code"], data["poster_file_id"], data["video_file_id"], info_with_footer, level,
-        data.get("hd_video_file_id"), meta=data.get("tmdb_meta"),
+        hd_file_id, meta=data.get("tmdb_meta"),
         trailer_video_file_id=t_vid, trailer_url=t_url,
     )
     await state.clear()
@@ -3910,8 +3976,21 @@ async def add_hd_code(message: Message, state: FSMContext):
 @dp.message(AddHD.waiting_video, F.video)
 async def add_hd_video(message: Message, state: FSMContext):
     data = await state.get_data()
+    movie = get_movie(data["code"])
+    hd_caption = (
+        format_storage_caption(
+            movie["info"], data["code"], BOT_USERNAME,
+            quality="1080p Full HD", max_len=1024,
+        )
+        if movie else None
+    )
     try:
-        sent = await bot.send_video(chat_id=MOVIE_STORAGE_CHANNEL_ID, video=message.video.file_id)
+        sent = await bot.send_video(
+            chat_id=MOVIE_STORAGE_CHANNEL_ID,
+            video=message.video.file_id,
+            caption=hd_caption,
+            parse_mode="HTML" if hd_caption else None,
+        )
         hd_file_id = sent.video.file_id
     except Exception as e:
         await message.answer(f"⚠️ Videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
@@ -5105,8 +5184,25 @@ async def edit_content_save(message: Message, state: FSMContext):
             await message.answer("⚠️ Iltimos, video fayl yuboring.")
             return
         storage_id = SERIES_STORAGE_CHANNEL_ID if (kind == "series" and field == "trailer_video_file_id") else MOVIE_STORAGE_CHANNEL_ID
+        item = get_movie(code) if kind == "movie" else get_series(code)
+        storage_caption = None
+        if item:
+            if field == "hd_video_file_id":
+                q_label = "1080p Full HD"
+            elif field == "trailer_video_file_id":
+                q_label = "Treyler"
+            elif kind == "movie" and item.get("hd_video_file_id"):
+                q_label = "720p"
+            else:
+                q_label = None
+            storage_caption = format_storage_caption(item["info"], code, BOT_USERNAME, quality=q_label, max_len=1024)
         try:
-            sent = await bot.send_video(chat_id=storage_id, video=message.video.file_id)
+            sent = await bot.send_video(
+                chat_id=storage_id,
+                video=message.video.file_id,
+                caption=storage_caption,
+                parse_mode="HTML" if storage_caption else None,
+            )
             value = sent.video.file_id
         except Exception as e:
             await message.answer(f"⚠️ Videoni saqlash kanaliga yuborib bo'lmadi.\n\nXato: {e}")
@@ -5536,6 +5632,56 @@ async def premium_reminder_loop():
         await asyncio.sleep(1800)
 
 
+async def announce_movie_photo(code: str) -> str:
+    """Tez import qilingan kinoni barcha e'lon kanallariga poster (yoki matn) bilan yuboradi."""
+    item = get_movie(code)
+    if not item:
+        return "❌ Kino topilmadi."
+    caption = announce_caption(item, code)
+    kb = _announce_post_keyboard("movie", code, item, include_trailer=True)
+    poster_id = item.get("poster_file_id")
+    if poster_id:
+        sent, errors = await _broadcast_announcement(
+            lambda cid: bot.send_photo(
+                chat_id=cid, photo=poster_id,
+                caption=caption, parse_mode="HTML", reply_markup=kb,
+            )
+        )
+        return _format_announce_report("Rasm", sent, errors)
+    sent, errors = await _broadcast_announcement(
+        lambda cid: bot.send_message(
+            chat_id=cid, text=caption,
+            parse_mode="HTML", reply_markup=kb,
+        )
+    )
+    return _format_announce_report("E'lon", sent, errors)
+
+
+async def announce_custom_movie_post(code: str, custom_caption: str) -> str:
+    """AI yaratgan tayyor viral postni barcha e'lon kanallariga poster bilan yuboradi."""
+    item = get_movie(code)
+    if not item:
+        return "❌ Kino topilmadi."
+    caption = append_movie_footer(escape(custom_caption or ""), code, BOT_USERNAME, max_len=1024)
+    kb = _announce_post_keyboard("movie", code, item, include_trailer=True)
+    poster_id = item.get("poster_file_id")
+    if poster_id:
+        sent, errors = await _broadcast_announcement(
+            lambda cid: bot.send_photo(
+                chat_id=cid, photo=poster_id,
+                caption=caption, parse_mode="HTML", reply_markup=kb,
+            )
+        )
+        return _format_announce_report("AI post", sent, errors)
+    sent, errors = await _broadcast_announcement(
+        lambda cid: bot.send_message(
+            chat_id=cid, text=caption,
+            parse_mode="HTML", reply_markup=kb,
+        )
+    )
+    return _format_announce_report("AI post", sent, errors)
+
+
 def _register_runtime_hooks():
     hooks.pass_gate = pass_gate
     hooks.check_subscription = check_subscription
@@ -5549,6 +5695,8 @@ def _register_runtime_hooks():
     hooks.tier_label = tier_label
     hooks.fmt_time = fmt_time
     hooks.fmt_price = fmt_price
+    hooks.announce_movie_photo = announce_movie_photo
+    hooks.announce_custom_movie_post = announce_custom_movie_post
 
 
 _register_runtime_hooks()

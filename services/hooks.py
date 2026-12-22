@@ -17,6 +17,8 @@ class RuntimeHooks:
     tier_label: Callable[[int], str] | None = None
     fmt_time: Callable[[int], str] | None = None
     fmt_price: Callable[[int], str] | None = None
+    announce_movie_photo: Callable[[str], Awaitable[str]] | None = None
+    announce_custom_movie_post: Callable[[str, str], Awaitable[str]] | None = None
 
 
 hooks = RuntimeHooks()
