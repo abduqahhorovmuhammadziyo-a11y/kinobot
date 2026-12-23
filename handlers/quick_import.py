@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import re
 import secrets
 import time
 from html import escape
@@ -680,7 +681,7 @@ async def quick_import_publish(callback: CallbackQuery):
     else:
         report = "⚠️ E'lon funksiyasi ulanmagan."
 
-    if report.startswith("✅") or (report.startswith("⚠️") and "e'lon kanali qo'shilmagan" not in report.lower()):
+    if report.startswith("✅") or re.search(r"\s([1-9]\d*)/\d+\s", report):
         draft["announced"] = True
 
     try:

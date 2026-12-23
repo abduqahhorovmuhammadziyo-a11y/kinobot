@@ -4834,7 +4834,7 @@ def announce_caption(item: dict, code: str) -> str:
 
 
 def _announce_post_keyboard(content_type: str, code: str, item: dict | None = None,
-                            include_trailer: bool = True) -> InlineKeyboardMarkup:
+                            include_trailer: bool = True, for_channel: bool = False) -> InlineKeyboardMarkup:
     deep_link = f"https://t.me/{BOT_USERNAME}?start={code}"
     label = "Filmni" if content_type == "movie" else "Serialni"
     rows = [[InlineKeyboardButton(text=f"🎬 {label} tomosha qilish", url=deep_link)]]
@@ -4846,7 +4846,14 @@ def _announce_post_keyboard(content_type: str, code: str, item: dict | None = No
             )])
         elif item.get("trailer_url"):
             rows.append([InlineKeyboardButton(text="▶️ Treyler (YouTube)", url=item["trailer_url"])])
-    rows.append([InlineKeyboardButton(text="📤 Ulashish", switch_inline_query=f"share_{code}")])
+    if for_channel:
+        # Telegram kanal postlarida switch_inline_query taqiqlangan — share/url tugmasidan foydalanamiz
+        title = ((item or {}).get("title") or "").strip() or f"Kod #{code}"
+        share_text = f"🎬 {title}\n🔢 Kino kodi: {code}"
+        share_url = f"https://t.me/share/url?url={quote(deep_link)}&text={quote(share_text)}"
+        rows.append([InlineKeyboardButton(text="📤 Ulashish", url=share_url)])
+    else:
+        rows.append([InlineKeyboardButton(text="📤 Ulashish", switch_inline_query=f"share_{code}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -4895,7 +4902,7 @@ async def announce_video_start(callback: CallbackQuery, state: FSMContext):
     item = get_movie(code) if content_type == "movie" else get_series(code)
     if item and item.get("trailer_video_file_id"):
         caption = announce_caption(item, code)
-        kb = _announce_post_keyboard(content_type, code, item, include_trailer=False)
+        kb = _announce_post_keyboard(content_type, code, item, include_trailer=False, for_channel=True)
         sent, errors = await _broadcast_announcement(
             lambda cid: bot.send_video(
                 chat_id=cid,
@@ -4924,7 +4931,7 @@ async def announce_video_receive(message: Message, state: FSMContext):
         await message.answer("❌ Topilmadi.")
         return
     caption = announce_caption(item, code)
-    kb = _announce_post_keyboard(content_type, code, item, include_trailer=False)
+    kb = _announce_post_keyboard(content_type, code, item, include_trailer=False, for_channel=True)
     sent, errors = await _broadcast_announcement(
         lambda cid: bot.send_video(
             chat_id=cid, video=message.video.file_id,
@@ -4949,7 +4956,7 @@ async def announce_photo(callback: CallbackQuery):
         await callback.answer("❌ Poster topilmadi.", show_alert=True)
         return
     caption = announce_caption(item, code)
-    kb = _announce_post_keyboard(content_type, code, item, include_trailer=True)
+    kb = _announce_post_keyboard(content_type, code, item, include_trailer=True, for_channel=True)
     sent, errors = await _broadcast_announcement(
         lambda cid: bot.send_photo(
             chat_id=cid, photo=item["poster_file_id"],
@@ -5638,7 +5645,7 @@ async def announce_movie_photo(code: str) -> str:
     if not item:
         return "❌ Kino topilmadi."
     caption = announce_caption(item, code)
-    kb = _announce_post_keyboard("movie", code, item, include_trailer=True)
+    kb = _announce_post_keyboard("movie", code, item, include_trailer=True, for_channel=True)
     poster_id = item.get("poster_file_id")
     if poster_id:
         sent, errors = await _broadcast_announcement(
@@ -5663,7 +5670,7 @@ async def announce_custom_movie_post(code: str, custom_caption: str) -> str:
     if not item:
         return "❌ Kino topilmadi."
     caption = append_movie_footer(escape(custom_caption or ""), code, BOT_USERNAME, max_len=1024)
-    kb = _announce_post_keyboard("movie", code, item, include_trailer=True)
+    kb = _announce_post_keyboard("movie", code, item, include_trailer=True, for_channel=True)
     poster_id = item.get("poster_file_id")
     if poster_id:
         sent, errors = await _broadcast_announcement(

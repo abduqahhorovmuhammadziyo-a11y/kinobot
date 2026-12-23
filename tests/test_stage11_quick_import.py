@@ -304,6 +304,16 @@ class Stage11QuickImportTests(unittest.TestCase):
             self.assertIsNone(saved["hd_video_file_id"])
             self.assertTrue(draft["announced"])
 
+            # 0/1 xatolik qaytarsa draft["announced"] False qolishi kerak (soxta "e'lon qilindi" bo'lmasligi uchun)
+            draft["announced"] = False
+            hooks.announce_movie_photo = AsyncMock(return_value="⚠️ Rasm 0/1 ta kanalga yuborildi.\n\nXatolar:\n• Test: error")
+            try:
+                with patch.object(qi, "ADMIN_IDS", [111]):
+                    await qi.quick_import_publish(cb)
+            finally:
+                hooks.announce_movie_photo = old_hook
+            self.assertFalse(draft["announced"])
+
         _run_coro(run())
 
 
