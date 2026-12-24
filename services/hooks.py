@@ -19,6 +19,7 @@ class RuntimeHooks:
     fmt_price: Callable[[int], str] | None = None
     announce_movie_photo: Callable[[str], Awaitable[str]] | None = None
     announce_custom_movie_post: Callable[[str, str], Awaitable[str]] | None = None
+    send_daily_digest: Callable[..., Awaitable[dict]] | None = None
 
 
 hooks = RuntimeHooks()

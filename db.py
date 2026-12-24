@@ -398,6 +398,23 @@ def init_db():
             if col not in existing:
                 cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
 
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS bot_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS daily_digest_log (
+            day_key TEXT PRIMARY KEY,
+            code TEXT,
+            is_special INTEGER NOT NULL DEFAULT 0,
+            sent_users INTEGER NOT NULL DEFAULT 0,
+            failed_users INTEGER NOT NULL DEFAULT 0,
+            sent_channels INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        )
+    """)
     _quiz.seed_starter_quizzes(cur)
     _games.init_games_tables(cur)
     _prem.init_premium_tables(cur)
@@ -2233,3 +2250,74 @@ def vote_battle(user_id: int, battle_id: int, choice: str, xp_reward: int = 5) -
 
 def delete_battle(battle_id: int) -> bool:
     return _games.delete_battle(connect, battle_id)
+
+
+# ============ BOT SOZLAMALARI VA KUNLIK AI TAVSIYA JURNALI ============
+def get_bot_setting(key: str, default: str | None = None) -> str | None:
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute("SELECT value FROM bot_settings WHERE key = ?", (key,))
+    row = cur.fetchone()
+    conn.close()
+    return row[0] if row else default
+
+
+def set_bot_setting(key: str, value: str):
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO bot_settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, str(value)),
+    )
+    conn.commit()
+    conn.close()
+
+
+def is_daily_digest_enabled(default: bool = True) -> bool:
+    val = get_bot_setting("daily_digest_enabled")
+    if val is None:
+        return default
+    return str(val).strip().lower() not in ("0", "false", "no", "off")
+
+
+def set_daily_digest_enabled(enabled: bool):
+    set_bot_setting("daily_digest_enabled", "1" if enabled else "0")
+
+
+def has_daily_digest_sent(day_key: str) -> bool:
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM daily_digest_log WHERE day_key = ?", (day_key,))
+    found = cur.fetchone() is not None
+    conn.close()
+    return found
+
+
+def record_daily_digest(day_key: str, code: str, is_special: bool,
+                        sent_users: int = 0, failed_users: int = 0,
+                        sent_channels: int = 0):
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT OR REPLACE INTO daily_digest_log "
+        "(day_key, code, is_special, sent_users, failed_users, sent_channels, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (day_key, str(code or ""), 1 if is_special else 0,
+         int(sent_users), int(failed_users), int(sent_channels), int(time.time())),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_recent_digest_codes(days: int = 14) -> set[str]:
+    cutoff = int(time.time()) - max(1, int(days)) * 86400
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT code FROM daily_digest_log WHERE created_at >= ? AND code IS NOT NULL AND code != ''",
+        (cutoff,),
+    )
+    codes = {str(r[0]) for r in cur.fetchall()}
+    conn.close()
+    return codes

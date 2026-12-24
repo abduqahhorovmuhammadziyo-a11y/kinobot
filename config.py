@@ -73,6 +73,10 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 FREE_DAILY_AI_LIMIT = int(os.getenv("FREE_DAILY_AI_LIMIT", "5") or 5)
 PREMIUM_DAILY_AI_LIMIT = int(os.getenv("PREMIUM_DAILY_AI_LIMIT", "30") or 30)
+DAILY_DIGEST_ENABLED = os.getenv("DAILY_DIGEST_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+DAILY_DIGEST_HOUR = max(0, min(23, int(os.getenv("DAILY_DIGEST_HOUR", "8") or 8)))
+DAILY_DIGEST_MINUTE = max(0, min(59, int(os.getenv("DAILY_DIGEST_MINUTE", "0") or 0)))
+DAILY_DIGEST_USE_SEARCH = os.getenv("DAILY_DIGEST_USE_SEARCH", "1").strip().lower() not in ("0", "false", "no", "off")
 
 # ============ O'YINLAR MARKAZI VA GAMIFIKATSIYA ============
 FREE_DAILY_QUIZ_LIMIT = 5

@@ -7,7 +7,7 @@ from urllib.parse import quote
 from datetime import datetime, timezone, timedelta
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command, CommandObject, StateFilter
-from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
 from aiogram.types import (
     Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery,
     ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, ChatMemberUpdated, ChatJoinRequest,
@@ -30,6 +30,7 @@ from config import (
     LIST_PAGE_SIZE, EP_PAGE_SIZE, TMDB_API_KEY,
     TRIAL_DAY_TOKEN_COST, PREMIUM_TOKEN_MULTIPLIER,
     WEBAPP_URL, WEBAPP_HOST, WEBAPP_PORT, WEBAPP_DEMO_USER_ID,
+    DAILY_DIGEST_ENABLED, DAILY_DIGEST_HOUR, DAILY_DIGEST_MINUTE, DAILY_DIGEST_USE_SEARCH,
 )
 from db import (
     init_db,
@@ -63,6 +64,8 @@ from db import (
     get_expiring_premium_users, mark_premium_reminded, extract_title,
     record_watch, get_rating_stats, get_content_subscribers,
     record_stars_payment,
+    get_catalog_snapshot,
+    is_daily_digest_enabled, has_daily_digest_sent, record_daily_digest, get_recent_digest_codes,
 )
 from keyboards.modern import (
     BTN_MENU_HOME, BTN_MENU_CATALOG, BTN_MENU_SEARCH, BTN_MENU_PROFILE, BTN_MENU_PREMIUM,
@@ -85,8 +88,15 @@ from handlers.modern import router as modern_router
 from handlers.quiz import router as quiz_router, BTN_QUIZ_ADMIN
 from handlers.games import router as games_router, open_duel_for_user, group_kinogame_command
 from handlers.premium import router as premium_router, BTN_PROMO_ADMIN, BTN_PROMO_ADD_ADMIN
+from services.daily_digest import (
+    build_daily_digest_html,
+    generate_daily_recommendation,
+    is_in_digest_window,
+    uz_now,
+)
 from handlers.quick_import import router as quick_import_router, BTN_QUICK_IMPORT
 from handlers.ai_mode import router as ai_mode_router
+from handlers.daily_digest import router as daily_digest_router, BTN_DAILY_DIGEST
 from webapp.server import start_webapp_runner
 
 bot = Bot(token=BOT_TOKEN)
@@ -97,6 +107,7 @@ dp.include_router(games_router)
 dp.include_router(premium_router)
 dp.include_router(quick_import_router)
 dp.include_router(ai_mode_router)
+dp.include_router(daily_digest_router)
 
 # ============ KIRISH REKLAMASI VA TOKEN HOLATI ============
 AD_OPENED = {}        # {user_id: vaqt}
@@ -158,7 +169,7 @@ ALL_PANEL_BUTTONS = {
     BTN_SOURCES, BTN_SPONSORS, BTN_ANNOUNCE_CHANNELS, BTN_TASK, BTN_ORDER, BTN_ALL_MOVIES,
     BTN_SEARCH, BTN_CATALOG, BTN_TOP, BTN_RANDOM, BTN_FAVORITES, BTN_EDIT_CONTENT,
     BTN_MENU_HOME, BTN_MENU_CATALOG, BTN_MENU_SEARCH, BTN_MENU_PROFILE, BTN_MENU_PREMIUM,
-    BTN_QUIZ_ADMIN, BTN_PROMO_ADMIN, BTN_PROMO_ADD_ADMIN, BTN_QUICK_IMPORT,
+    BTN_QUIZ_ADMIN, BTN_PROMO_ADMIN, BTN_PROMO_ADD_ADMIN, BTN_QUICK_IMPORT, BTN_DAILY_DIGEST,
 }
 SEARCH_CACHE = {}  # {user_id: (query, results)}
 # =====================================
@@ -721,7 +732,7 @@ def admin_reply_panel() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_TASK), KeyboardButton(text=BTN_SOURCES)],
             [KeyboardButton(text=BTN_SPONSORS), KeyboardButton(text=BTN_ANNOUNCE_CHANNELS)],
             [KeyboardButton(text=BTN_QUIZ_ADMIN), KeyboardButton(text=BTN_PROMO_ADMIN)],
-            [KeyboardButton(text=BTN_PROMO_ADD_ADMIN)],
+            [KeyboardButton(text=BTN_PROMO_ADD_ADMIN), KeyboardButton(text=BTN_DAILY_DIGEST)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Admin panel"
@@ -5689,6 +5700,165 @@ async def announce_custom_movie_post(code: str, custom_caption: str) -> str:
     return _format_announce_report("AI post", sent, errors)
 
 
+_DAILY_DIGEST_LOCK = asyncio.Lock()
+
+
+async def send_daily_digest(preview_chat_id: int | None = None, force: bool = False) -> dict:
+    """Gemini orqali bugungi kun ma'lumoti va kinotavsiyani tayyorlab, kanal + barcha obunachilarga yuboradi."""
+    async with _DAILY_DIGEST_LOCK:
+        now = uz_now()
+        day_key = now.strftime("%Y-%m-%d")
+        if not preview_chat_id and not force and has_daily_digest_sent(day_key):
+            return {"ok": False, "error": "Bugungi tavsiya allaqachon yuborilgan."}
+
+        catalog = get_catalog_snapshot(limit=120)
+        if not catalog:
+            return {"ok": False, "error": "Katalog bo'sh — tavsiya qilinadigan kino yo'q."}
+
+        recent_codes = get_recent_digest_codes(days=14)
+        digest = await asyncio.to_thread(
+            generate_daily_recommendation,
+            catalog,
+            now,
+            recent_codes,
+            None,
+            None,
+            DAILY_DIGEST_USE_SEARCH,
+        )
+        if not digest:
+            return {"ok": False, "error": "Gemini javob bermadi (GEMINI_API_KEY ni tekshiring)."}
+
+        code = str(digest["code"])
+        item = get_movie(code)
+        kind = "movie"
+        if not item:
+            item = get_series(code)
+            kind = "series"
+        if not item:
+            return {"ok": False, "error": f"Tanlangan kod ({code}) bazadan topilmadi."}
+
+        caption = build_daily_digest_html(
+            digest, item, code, kind=kind, bot_username=BOT_USERNAME, max_len=1024
+        )
+        kb = _announce_post_keyboard(kind, code, item, include_trailer=True, for_channel=True)
+        poster_id = item.get("poster_file_id")
+
+        async def _send_to(chat_id: int):
+            if poster_id:
+                await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=poster_id,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                )
+            else:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=caption,
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                )
+
+        if preview_chat_id is not None:
+            try:
+                await _send_to(preview_chat_id)
+            except Exception as e:
+                return {"ok": False, "error": str(e)[:180]}
+            return {
+                "ok": True,
+                "code": code,
+                "is_special_day": digest["is_special_day"],
+                "used_search": digest.get("used_search", False),
+            }
+
+        # 1) Barcha e'lon kanallariga
+        sent_channels, ch_errors = await _broadcast_announcement(_send_to)
+        if ch_errors == ["NO_CHANNELS"]:
+            ch_errors = []
+
+        # 2) Botdagi BARCHA foydalanuvchilarga
+        users = get_all_users()
+        sent_users = 0
+        failed_users = 0
+        for uid in users:
+            for attempt in range(2):
+                try:
+                    await _send_to(uid)
+                    sent_users += 1
+                    break
+                except TelegramRetryAfter as e:
+                    if attempt == 0:
+                        await asyncio.sleep(min(float(e.retry_after) + 0.5, 15.0))
+                        continue
+                    failed_users += 1
+                except TelegramForbiddenError:
+                    failed_users += 1
+                    remove_user(uid)
+                    break
+                except Exception:
+                    failed_users += 1
+                    break
+            await asyncio.sleep(0.05)
+
+        record_daily_digest(
+            day_key=day_key,
+            code=code,
+            is_special=digest["is_special_day"],
+            sent_users=sent_users,
+            failed_users=failed_users,
+            sent_channels=sent_channels,
+        )
+
+        kind_note = "🎉 Maxsus kun + kinotavsiya" if digest["is_special_day"] else "🎬 Oddiy kun — faqat kinotavsiya"
+        err_note = ("\n\nKanal xatolari:\n" + "\n".join(ch_errors)) if ch_errors else ""
+        summary = (
+            "🌅 <b>Kunlik AI tavsiya yuborildi!</b>\n\n"
+            f"Tur: {kind_note}\n"
+            f"Kod: <code>{escape(code)}</code>\n"
+            f"👤 Obunachilar: <b>{sent_users}</b> yuborildi, <b>{failed_users}</b> xato\n"
+            f"📡 Kanallar: <b>{sent_channels}</b> ta{err_note}"
+        )
+        for admin_id in ADMIN_IDS:
+            try:
+                await bot.send_message(admin_id, summary, parse_mode="HTML")
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            "code": code,
+            "is_special_day": digest["is_special_day"],
+            "used_search": digest.get("used_search", False),
+            "sent_users": sent_users,
+            "failed_users": failed_users,
+            "sent_channels": sent_channels,
+            "channel_errors": ch_errors,
+        }
+
+
+async def daily_digest_loop():
+    """Har kuni ertalab belgilangan soatda (standart 08:00 Toshkent) kunlik tavsiyani yuboradi."""
+    while True:
+        try:
+            now = uz_now()
+            day_key = now.strftime("%Y-%m-%d")
+            if (
+                is_daily_digest_enabled(DAILY_DIGEST_ENABLED)
+                and is_in_digest_window(now, DAILY_DIGEST_HOUR, DAILY_DIGEST_MINUTE, window_minutes=120)
+                and not has_daily_digest_sent(day_key)
+            ):
+                res = await send_daily_digest()
+                if not res.get("ok"):
+                    print(f"Kunlik AI tavsiya yuborilmadi: {res.get('error')}")
+                    # API xato bo'lsa, bir daqiqa spam qilmaslik uchun 15 daqiqa kutamiz
+                    await asyncio.sleep(900)
+                    continue
+        except Exception as e:
+            print(f"Kunlik tavsiya loop xatosi: {e}")
+        await asyncio.sleep(30)
+
+
 def _register_runtime_hooks():
     hooks.pass_gate = pass_gate
     hooks.check_subscription = check_subscription
@@ -5704,6 +5874,7 @@ def _register_runtime_hooks():
     hooks.fmt_price = fmt_price
     hooks.announce_movie_photo = announce_movie_photo
     hooks.announce_custom_movie_post = announce_custom_movie_post
+    hooks.send_daily_digest = send_daily_digest
 
 
 _register_runtime_hooks()
@@ -5737,6 +5908,7 @@ async def main():
     )
     asyncio.create_task(ad_reminder_loop())
     asyncio.create_task(premium_reminder_loop())
+    asyncio.create_task(daily_digest_loop())
     try:
         await dp.start_polling(bot)
     finally:
