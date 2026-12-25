@@ -117,3 +117,12 @@ WEBAPP_URL = _resolve_webapp_url()
 WEBAPP_HOST = os.getenv("WEBAPP_HOST", "0.0.0.0")
 WEBAPP_PORT = int(os.getenv("WEBAPP_PORT") or os.getenv("PORT") or "8080")
 WEBAPP_DEMO_USER_ID = int(os.getenv("WEBAPP_DEMO_USER_ID", "0") or 0)
+
+# ============ OMMAVIY SEO SAYT (UZFILM 52) ============
+SITE_NAME = os.getenv("SITE_NAME", "UZFILM 52").strip() or "UZFILM 52"
+SITE_URL = os.getenv("SITE_URL", "").strip().rstrip("/") or WEBAPP_URL
+SITE_DESCRIPTION = os.getenv(
+    "SITE_DESCRIPTION",
+    "UZFILM 52 — O'zbek tilidagi eng yangi kinolar, seriallar, multfilmlar va premyeralar katalogi. "
+    "Treyler, reyting, tavsif va Telegram botda 720p/1080p HD ko'rish.",
+).strip()

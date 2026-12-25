@@ -2321,3 +2321,29 @@ def get_recent_digest_codes(days: int = 14) -> set[str]:
     codes = {str(r[0]) for r in cur.fetchall()}
     conn.close()
     return codes
+
+
+def get_all_content_for_sitemap(limit: int = 50000) -> list[dict]:
+    """SEO sitemap.xml uchun barcha kino va seriallarning ixcham ro'yxati."""
+    conn = connect()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT kind, code, title, year, info, added_date FROM ("
+        "  SELECT 'movie' AS kind, code, title, year, info, added_date, rowid AS rid FROM movies "
+        "  UNION ALL "
+        "  SELECT 'series' AS kind, code, title, year, info, added_date, rowid AS rid FROM series"
+        ") ORDER BY added_date DESC, rid DESC LIMIT ?",
+        (limit,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return [
+        {
+            "kind": k,
+            "code": str(c),
+            "title": t or extract_title(info or "", str(c)),
+            "year": y,
+            "added_date": str(d or ""),
+        }
+        for k, c, t, y, info, d in rows
+    ]

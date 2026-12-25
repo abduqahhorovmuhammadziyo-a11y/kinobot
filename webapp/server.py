@@ -13,6 +13,7 @@ from services.hooks import hooks
 from services.metadata import format_card_badges, GENRE_CHOICES
 from services.passport import generate_passport_png
 from webapp.auth import verify_telegram_init_data
+from webapp.site import register_site_routes
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 POSTER_CACHE: dict[str, bytes] = {}
@@ -277,7 +278,11 @@ async def api_poster(request: web.Request) -> web.Response:
     bot = request.app.get("bot")
     if file_id and bot:
         if file_id in POSTER_CACHE:
-            return web.Response(body=POSTER_CACHE[file_id], content_type="image/jpeg")
+            return web.Response(
+                body=POSTER_CACHE[file_id],
+                content_type="image/jpeg",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
         try:
             tg_file = await bot.get_file(file_id)
             buf = await bot.download_file(tg_file.file_path)
@@ -285,12 +290,20 @@ async def api_poster(request: web.Request) -> web.Response:
             if len(POSTER_CACHE) >= 100:
                 POSTER_CACHE.clear()
             POSTER_CACHE[file_id] = raw_bytes
-            return web.Response(body=raw_bytes, content_type="image/jpeg")
+            return web.Response(
+                body=raw_bytes,
+                content_type="image/jpeg",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
         except Exception:
             pass
 
     svg = _placeholder_poster_svg(item.get("title", ""), code)
-    return web.Response(body=svg, content_type="image/svg+xml")
+    return web.Response(
+        body=svg,
+        content_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 async def api_favorite(request: web.Request) -> web.Response:
@@ -591,7 +604,10 @@ def create_webapp(bot=None, bot_username: str = "", demo_user_id: int = 0) -> we
     app["bot_username"] = bot_username
     app["demo_user_id"] = demo_user_id
 
-    app.router.add_get("/", index_handler)
+    # Ommaviy Google SEO sayti (UZFILM 52)
+    register_site_routes(app)
+    # Telegram Mini App
+    app.router.add_get("/app", index_handler)
     app.router.add_static("/static", STATIC_DIR)
 
     app.router.add_get("/api/bootstrap", api_bootstrap)

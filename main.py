@@ -5890,7 +5890,7 @@ async def main():
     if WEBAPP_URL.startswith("https://"):
         try:
             await bot.set_chat_menu_button(
-                menu_button=MenuButtonWebApp(text="📱 Ilova", web_app=WebAppInfo(url=WEBAPP_URL))
+                menu_button=MenuButtonWebApp(text="📱 Ilova", web_app=WebAppInfo(url=f"{WEBAPP_URL}/app"))
             )
         except Exception as e:
             print(f"Menu button o'rnatilmadi: {e}")

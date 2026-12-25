@@ -43,7 +43,7 @@ def dashboard_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
     if WEBAPP_URL.startswith("https://"):
         rows.append([InlineKeyboardButton(
             text="📱 Ilovani ochish (UZFILM App)",
-            web_app=WebAppInfo(url=WEBAPP_URL),
+            web_app=WebAppInfo(url=f"{WEBAPP_URL}/app"),
         )])
     if user_id is not None:
         last = get_last_watched(user_id)
