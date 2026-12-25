@@ -285,6 +285,8 @@ def _layout(
         f'<meta name="twitter:image" content="{escape(og_img)}">'
         if og_img else ""
     )
+    gsv = (config.GOOGLE_SITE_VERIFICATION or "").strip()
+    gsv_tag = f'<meta name="google-site-verification" content="{escape(gsv)}">' if gsv else ""
     tg_script = (
         '<script src="https://telegram.org/js/telegram-web-app.js"></script>'
         '<script>(function(){try{var t=window.Telegram&&window.Telegram.WebApp;'
@@ -306,6 +308,7 @@ def _layout(
         f'<title>{escape(full_title)}</title>'
         f'<meta name="description" content="{escape(meta_desc)}">'
         f'<meta name="robots" content="{escape(robots)}">'
+        f'{gsv_tag}'
         f'<link rel="canonical" href="{escape(canonical)}">'
         f'<meta property="og:site_name" content="{escape(site_name)}">'
         f'<meta property="og:title" content="{escape(full_title)}">'

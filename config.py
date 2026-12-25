@@ -126,3 +126,7 @@ SITE_DESCRIPTION = os.getenv(
     "UZFILM 52 — O'zbek tilidagi eng yangi kinolar, seriallar, multfilmlar va premyeralar katalogi. "
     "Treyler, reyting, tavsif va Telegram botda 720p/1080p HD ko'rish.",
 ).strip()
+GOOGLE_SITE_VERIFICATION = os.getenv(
+    "GOOGLE_SITE_VERIFICATION",
+    "LtDClK44W2XF5ERwtG9gXAtyoRONsnuc0sfkSyP0GtM",
+).strip()

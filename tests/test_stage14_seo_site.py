@@ -71,6 +71,7 @@ class SeoSiteRouteTests(AioHTTPTestCase):
         self.assertIn("Interstellar", home_html)
         self.assertIn("application/ld+json", home_html)
         self.assertIn("https://uzfilm52.uz/", home_html)
+        self.assertIn("google-site-verification", home_html)
         self.assertIn("telegram-web-app.js", home_html)
 
         r_movies = await self.client.get("/kinolar")
